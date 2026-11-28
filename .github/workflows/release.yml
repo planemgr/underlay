@@ -90,3 +90,82 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes underlay*
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # Signs the rpms and adds them to the dnf/zypper repository served from the gh-pages branch.
+  rpm-repo:
+    needs: release
+    runs-on: ubuntu-24.04
+    container: fedora:43
+    permissions:
+      contents: write
+    concurrency: rpm-repo
+    env:
+      REPO_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/rpm
+    steps:
+      - run: dnf -y install --setopt=install_weak_deps=False git createrepo_c rpm-sign gnupg2
+
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Check out gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url=https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git
+          if git ls-remote --exit-code --heads "$url" gh-pages; then
+            git clone --depth 1 --branch gh-pages "$url" site
+          else
+            git init -b gh-pages site
+            git -C site remote add origin "$url"
+          fi
+
+      - name: Import signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          test -n "$GPG_PRIVATE_KEY" || { echo "::error::GPG_PRIVATE_KEY secret is not set"; exit 1; }
+          umask 077
+          printf '%s' "$GPG_PASSPHRASE" > "$RUNNER_TEMP/passphrase"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback \
+            --passphrase-file "$RUNNER_TEMP/passphrase" --import
+          fpr=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+          echo "GPG_FPR=$fpr" >> "$GITHUB_ENV"
+          cat > ~/.rpmmacros <<MACROS
+          %_gpg_name $fpr
+          %_gpg_sign_cmd_extra_args --pinentry-mode loopback --passphrase-file $RUNNER_TEMP/passphrase
+          MACROS
+
+      - name: Sign rpms and update the repository
+        run: |
+          mkdir -p site/rpm/packages
+          rpmsign --addsign dist/*.rpm
+          cp dist/*.rpm site/rpm/packages/
+          createrepo_c --update site/rpm
+          gpg --batch --yes --pinentry-mode loopback --passphrase-file "$RUNNER_TEMP/passphrase" \
+            --local-user "$GPG_FPR" --detach-sign --armor site/rpm/repodata/repomd.xml
+          gpg --armor --export "$GPG_FPR" > site/rpm/repodata/repomd.xml.key
+          cat > site/rpm/underlay.repo <<REPO
+          [underlay]
+          name=underlay
+          baseurl=$REPO_URL
+          type=rpm-md
+          enabled=1
+          autorefresh=1
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=$REPO_URL/repodata/repomd.xml.key
+          REPO
+          touch site/.nojekyll
+          rm -f "$RUNNER_TEMP/passphrase"
+
+      - name: Publish
+        working-directory: site
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add -A
+          git commit -m "rpm: ${GITHUB_REF_NAME}"
+          git push origin gh-pages
