@@ -82,7 +82,14 @@ systemctl enable --now underlay                          # Debian, Ubuntu, Fedor
 rc-update add underlay default && rc-service underlay start   # Alpine
 ```
 
-The packages aren't signed yet, so Alpine needs `apk add --allow-untrusted`.
+On Fedora, RHEL and SUSE, the signed rpm repository keeps underlay up to date:
+
+```sh
+dnf config-manager addrepo --from-repofile=https://planemgr.github.io/underlay/rpm/underlay.repo  # dnf5
+zypper addrepo https://planemgr.github.io/underlay/rpm/underlay.repo
+```
+
+The deb and apk packages aren't signed yet, so Alpine needs `apk add --allow-untrusted`.
 
 ## Running
 
