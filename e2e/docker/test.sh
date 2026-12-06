@@ -3,7 +3,7 @@
 #   1. every node reaches every other node's mesh address, NATed ones included
 #   2. a restarted daemon keeps the node's key and tunnels
 #   3. rebooted nodes (new keys) rejoin with their old mesh addresses
-#   4. with a node down, the mesh keeps working and a new node still joins
+#   4. with a node down, the mesh keeps working and a new node still joins (one that doesn't publish)
 #   5. after every node reboots at once, the cluster forms again with the same addresses
 #   6. Terraform reads the roster through the provider, twice, and leaves nothing behind
 #   7. the CLI reads the roster too, and finds the first reachable node
@@ -162,6 +162,13 @@ summary "${NODES[@]}" pub3
 echo "  how it re-formed:"
 compose logs --no-log-prefix --since 5m "${NODES[@]}" pub3 2>/dev/null |
   grep -oE "(starting the cluster as|merged with|admitted by|rejoined with a new key|refused|recovered the roster).*" | sort | uniq -c | sed 's/^/   /'
+# pub3 joined and rejoined through the record, but never listed itself or seeded
+pub3_log=$(compose logs --no-log-prefix pub3 2>/dev/null)
+grep -q "not publishing" <<<"$pub3_log" || fail "pub3 didn't read UNDERLAY_PUBLISH=false"
+if grep -qE "published the cluster record|starting the cluster as" <<<"$pub3_log"; then
+  fail "pub3 published the cluster record with UNDERLAY_PUBLISH=false"
+fi
+echo "  pub3 joined twice without publishing"
 
 echo "== 6. Terraform reads the roster without joining"
 # The checks are preconditions in terraform/main.tf, which plan evaluates. The second run finds
