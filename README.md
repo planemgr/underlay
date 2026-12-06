@@ -223,7 +223,11 @@ The workspace has one crate per thing it ships, around the protocol library:
 | `crates/underlay-cli`                | the `underlay` command                                                                                        |
 | `crates/terraform-provider-underlay` | the provider; it speaks Terraform's plugin protocol (`proto/`, compiled at build time, without protoc) itself |
 
-Dependency versions live in the root `Cargo.toml` (`[workspace.dependencies]`) only.
+Dependency versions live in the root `Cargo.toml` (`[workspace.dependencies]`) only. The
+provider's registry docs are in `crates/terraform-provider-underlay/registry/`, which every
+release copies to
+[planemgr/terraform-provider-underlay](https://github.com/planemgr/terraform-provider-underlay),
+the repository the registries read; see [RELEASING.md](RELEASING.md).
 
 The end-to-end test runs on a private DHT (`crates/underlay/examples/dht_node.rs`) and covers the full mesh
 (including NAT to NAT on a shared LAN), daemon restarts keeping keys and tunnels, reboots with new

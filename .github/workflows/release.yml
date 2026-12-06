@@ -8,7 +8,23 @@ permissions:
   contents: read
 
 jobs:
+  # The daemon, the CLI and the provider share one version (Cargo.toml's [workspace.package]),
+  # and the tag must be it: what the binaries say is what the release and the registries say
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The tag is the crates' version
+        run: |
+          versions=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)
+          if [ "$versions" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but the crates are at $(echo $versions): bump [workspace.package] version"
+            exit 1
+          fi
+
   build:
+    needs: version
     env:
       NFPM_VERSION: 2.47.0
     strategy:
@@ -83,6 +99,7 @@ jobs:
   #   terraform-provider-underlay_v<version>, and signed checksums (made in the release job);
   # - the CLI on its own (on Linux it is also in the tarball and the packages above).
   portable:
+    needs: version
     strategy:
       matrix:
         include:
@@ -260,3 +277,61 @@ jobs:
           git add -A
           git commit -m "rpm: ${GITHUB_REF_NAME}"
           git push origin gh-pages
+
+  # The Terraform and OpenTofu registries only read a provider from a GitHub repository named
+  # terraform-provider-<name>: releases (the zips, the manifest, the signed checksums) and docs/.
+  # planemgr/terraform-provider-underlay is that repository; it gets every release at the same
+  # tag, with the same assets as the release above and crates/terraform-provider-underlay/registry/
+  # (README and docs) as of this tag. Needs PROVIDER_MIRROR_TOKEN: see RELEASING.md.
+  provider-mirror:
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: release
+    concurrency: provider-mirror
+    env:
+      MIRROR: planemgr/terraform-provider-underlay
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: underlay
+
+      - uses: actions/checkout@v7
+        with:
+          repository: planemgr/terraform-provider-underlay
+          token: ${{ secrets.PROVIDER_MIRROR_TOKEN }}
+          path: mirror
+
+      - name: Download the provider's release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir assets \
+            --pattern "terraform-provider-underlay_${GITHUB_REF_NAME#v}_*"
+          ls -l assets
+
+      - name: Sync the README and docs
+        working-directory: mirror
+        run: |
+          rsync -a --delete --exclude .git ../underlay/crates/terraform-provider-underlay/registry/ ./
+          cp ../underlay/LICENSE .
+          git config user.name 'github-actions[bot]'
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "docs as of underlay ${GITHUB_REF_NAME}"
+            git push origin HEAD
+          fi
+
+      - name: Release
+        working-directory: mirror
+        env:
+          GH_TOKEN: ${{ secrets.PROVIDER_MIRROR_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$MIRROR" >/dev/null 2>&1; then
+            echo "$MIRROR already has $GITHUB_REF_NAME"
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$MIRROR" --target "$(git rev-parse HEAD)" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Built from [planemgr/underlay $GITHUB_REF_NAME]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME), where the changes are listed." \
+            ../assets/*
