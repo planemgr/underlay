@@ -2,7 +2,7 @@
 
 description="underlay WireGuard mesh"
 command=/bin/sh
-command_args="-c 'set -a && . /etc/underlay/underlay.conf && exec /usr/bin/underlay'"
+command_args="-c 'set -a && . /etc/underlay/underlay.conf && exec /usr/bin/underlayd'"
 supervisor=supervise-daemon
 respawn_delay=1
 respawn_max=0

@@ -3,14 +3,16 @@
 #   internet 198.51.100.0/24 ("public": a documentation range, so it counts as public)
 #     dht    .2   private Mainline DHT the nodes bootstrap from
 #     pub0-2 .10-.12  nodes with a public address
-#     pub3   .13  joins late (test step 3)
+#     pub3   .13  joins late (test step 4)
+#     tf     .20  runs Terraform with the provider (test step 6), which reads the roster without joining
+#     cli    .21  runs the CLI (test step 7), which does the same from the shell
 #     router .254 NATs the LAN below
 #   lan 192.168.50.0/24, routed out through the router (entrypoint.sh replaces Docker's route)
 #     nat0   .10  node behind NAT
 #     nat1   .11  node behind NAT, on the same LAN as nat0
 #
 # Restarting a container is like rebooting the node: the interface goes, the node gets a new key.
-# Killing the daemon (pkill underlay) is a daemon restart: the entrypoint starts it again.
+# Killing the daemon (pkill underlayd) is a daemon restart: the entrypoint starts it again.
 
 x-node: &node
   build:
@@ -20,7 +22,7 @@ x-node: &node
   cap_add: [NET_ADMIN]
   env_file: [join.env]
   environment: &env
-    RUST_LOG: info,underlay=debug,mainline=error,pkarr=error,netlink_packet_route=error
+    RUST_LOG: info,underlay=debug,underlayd=debug,mainline=error,pkarr=error,netlink_packet_route=error
     UNDERLAY_DHT_BOOTSTRAP: 198.51.100.2:6881
     UNDERLAY_GOSSIP_SECS: "2"
     UNDERLAY_RECORD_SECS: "4"
@@ -68,6 +70,31 @@ services:
     networks:
       internet: { ipv4_address: 198.51.100.13 }
 
+  tf:
+    image: underlay-test
+    profiles: [tools]
+    env_file: [join.env]
+    environment:
+      TF_CLI_CONFIG_FILE: /terraform/terraformrc
+      TF_IN_AUTOMATION: "1"
+      TF_DATA_DIR: /tmp/terraform
+    volumes: ["./terraform:/terraform:ro"]
+    working_dir: /terraform
+    # The join token reaches Terraform as an (ephemeral) input variable
+    entrypoint: ["sh", "-c", "TF_VAR_join_token=$$UNDERLAY_JOIN_TOKEN exec terraform \"$$@\"", "terraform"]
+    networks:
+      internet: { ipv4_address: 198.51.100.20 }
+
+  cli:
+    image: underlay-test
+    profiles: [tools]
+    env_file: [join.env]
+    environment:
+      UNDERLAY_DHT_BOOTSTRAP: 198.51.100.2:6881
+    entrypoint: ["underlay"]
+    networks:
+      internet: { ipv4_address: 198.51.100.21 }
+
   router:
     image: underlay-test
     cap_add: [NET_ADMIN]
@@ -93,6 +120,10 @@ services:
 
 networks:
   internet:
+    # Docker 28+ drops packets for this network's containers that arrive on another bridge, and
+    # with br_netfilter that includes the LAN's packets on their way to the router: let them be
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: nat-unprotected
     ipam:
       config: [{ subnet: 198.51.100.0/24, gateway: 198.51.100.1 }]
   lan:

@@ -1,0 +1,10 @@
+// go-plugin's controller service (github.com/hashicorp/go-plugin, internal/plugin): the client
+// asks the plugin to exit through it.
+syntax = "proto3";
+package plugin;
+
+message Empty {}
+
+service GRPCController {
+  rpc Shutdown(Empty) returns (Empty);
+}

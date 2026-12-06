@@ -22,6 +22,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::endpoints::is_public;
 use crate::util::PubKey;
 
 /// Tombstones are forgotten after this long; until then their address stays with their name
@@ -52,6 +53,19 @@ pub struct Member {
 }
 
 impl Member {
+    /// The member's endpoints without their ports, public ones first, each once
+    pub fn addresses(&self) -> Vec<IpAddr> {
+        let mut ips: Vec<IpAddr> = Vec::new();
+        for ip in self.endpoints.iter().map(|e| e.ip().to_canonical()) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        // Stable, so each kind keeps the node's order
+        ips.sort_by_key(|ip| !is_public(*ip));
+        ips
+    }
+
     fn same_identity(&self, other: &Member) -> bool {
         self.wg_key == other.wg_key
             && self.mesh_ip == other.mesh_ip
@@ -367,6 +381,25 @@ mod tests {
 
     fn claim(name: &str, key: u8) -> Claim<'_> {
         Claim { name, wg_key: PubKey([key; 32]), endpoints: vec![], hint: None }
+    }
+
+    #[test]
+    fn member_addresses_put_public_ones_first() {
+        let endpoints = ["10.0.0.5:51820", "203.0.113.7:51820", "[2001:db8::7]:51820", "10.0.0.5:51820"];
+        let m = Member {
+            name: "cp-0".into(),
+            wg_key: PubKey([1; 32]),
+            mesh_ip: "100.64.0.1".parse().unwrap(),
+            probe: 0,
+            first_seen: 0,
+            generation: 0,
+            removed: false,
+            heartbeat: 0,
+            endpoints: endpoints.iter().map(|e| e.parse().unwrap()).collect(),
+            endpoints_at: 0,
+        };
+        let ips: Vec<String> = m.addresses().iter().map(ToString::to_string).collect();
+        assert_eq!(ips, ["203.0.113.7", "2001:db8::7", "10.0.0.5"]);
     }
 
     #[test]
