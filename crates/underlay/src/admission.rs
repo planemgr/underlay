@@ -250,7 +250,7 @@ async fn handle<H: Handler>(
     // Bound to our fresh ephemeral key, so it can't be a replay
     let msg = read_frame(&mut stream, NOISE_MAX).await?;
     let n = hs.read_message(&msg, &mut buf).map_err(|_| anyhow!("handshake doesn't authenticate"))?;
-    let message: AdmissionMessage = serde_json::from_slice(&buf[..n]).context("malformed admission request")?;
+    let message = AdmissionMessage::from_slice(&buf[..n])?;
     match message {
         AdmissionMessage::Admission(req) => {
             ensure!(
