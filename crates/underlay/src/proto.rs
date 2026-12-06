@@ -24,6 +24,9 @@ use crate::util::PubKey;
 /// Requests and responses larger than this are refused (a roster of thousands of nodes fits)
 pub const MAX_FRAME: usize = 8 << 20;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// The pause after a failed accept. Errors like running out of file descriptors last, and
+/// would otherwise turn the accept loop into a busy loop that floods the log.
+pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdmissionRequest {
