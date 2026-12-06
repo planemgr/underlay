@@ -50,8 +50,12 @@ scripts:
   preremove: packaging/scripts/preremove.sh
   postremove: packaging/scripts/postremove.sh
 
-# The systemd scripts do nothing without systemd, the apk only needs its own removal
+# The systemd scripts do nothing without systemd, the apk needs its own removal and upgrade
 overrides:
   apk:
     scripts:
       preremove: packaging/scripts/apk-preremove.sh
+
+apk:
+  scripts:
+    postupgrade: packaging/scripts/apk-postupgrade.sh
