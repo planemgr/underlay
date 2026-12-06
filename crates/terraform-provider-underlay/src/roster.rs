@@ -57,11 +57,14 @@ impl Config {
             Value::Null => {}
             Value::List(names) => {
                 for name in names {
+                    // As the daemon reads UNDERLAY_NAME, and as address() reads its name
                     match name {
-                        Value::String(name) if valid_name(name) => probe_names.push(name.clone()),
+                        Value::String(name) if valid_name(&name.trim().to_lowercase()) => {
+                            probe_names.push(name.trim().to_lowercase())
+                        }
                         other => problems.push(invalid(
                             "probe_names",
-                            format!("{other:?} is not a node name (a DNS label: lowercase letters, digits and dashes)"),
+                            format!("{other:?} is not a node name (a DNS label: letters, digits and dashes)"),
                         )),
                     }
                 }
@@ -234,6 +237,11 @@ mod tests {
             problems(config(vec![("probe_names", names.clone()), ("probe_port", Value::Number(6443.0))])).is_empty()
         );
         assert_eq!(problems(config(vec![("probe_names", names)])), ["probe_port"]);
+        let mixed_case = config(vec![
+            ("probe_names", Value::List(vec![Value::string(" Staging-CP-0 ")])),
+            ("probe_port", Value::Number(6443.0)),
+        ]);
+        assert_eq!(Config::parse(&mixed_case).unwrap().unwrap().probe_names, ["staging-cp-0"]);
         assert_eq!(problems(config(vec![("probe_port", Value::Number(70000.0))])), ["probe_port"]);
         assert_eq!(
             problems(config(vec![("probe_names", Value::List(vec![Value::string("CP 0")]))])),
