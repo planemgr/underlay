@@ -119,7 +119,8 @@ fn roster_schema() -> Schema {
                 "timeout",
                 json!("string"),
                 Use::Optional,
-                "How long reading the roster and probing may take together, like \"30s\" (the default) or \"2m\", at most a day.",
+                "How long reading the roster and probing may take together, like \"30s\" (the default) or \"2m\", \
+                 at most a day. Units as in Go: ns, us, ms, s, m and h.",
             ),
             attribute(
                 "members",

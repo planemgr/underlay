@@ -164,7 +164,7 @@ fn member(m: &Member) -> Value {
     ])
 }
 
-/// A duration as Terraform writes them: "30s", "1.5m", "1h30m", "500ms"
+/// A duration as Terraform (Go) writes them: "30s", "1.5m", "1h30m", "500ms", "1500000us"
 fn parse_duration(s: &str) -> Option<Duration> {
     let mut rest = s.trim();
     if rest.is_empty() {
@@ -177,6 +177,9 @@ fn parse_duration(s: &str) -> Option<Duration> {
             rest[number_end..].find(|c: char| c.is_ascii_digit() || c == '.').map_or(rest.len(), |i| number_end + i);
         let number: f64 = rest[..number_end].parse().ok()?;
         let unit = match &rest[number_end..unit_end] {
+            "ns" => 1e-9,
+            // Go takes the micro sign and the Greek mu alike
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1e-6,
             "ms" => 0.001,
             "s" => 1.0,
             "m" => 60.0,
@@ -223,6 +226,10 @@ mod tests {
         assert_eq!(parse_duration("1m30s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_duration("1.5h"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
+        assert_eq!(parse_duration("1500000us"), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_duration("1500000\u{b5}s"), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_duration("1500000\u{3bc}s"), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_duration("2s500000000ns"), Some(Duration::from_millis(2500)));
         // Too long for a Duration, or only once added up
         for bad in ["", "30", "s", "30x", "1m30", "-1s", "1e30h", "10000000000000000000s10000000000000000000s"] {
             assert_eq!(parse_duration(bad), None, "{bad}");
