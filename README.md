@@ -53,6 +53,10 @@ anyway; the design doesn't try to defend against token holders.
   there's room and refresh their entry; stale ones drop out. When no member answers a joining
   node with a public address, it starts the cluster itself (seeds it). If two nodes seed at
   once, each finds the other in the record, asks it for admission and the rosters merge.
+- **Reading without joining.** A token holder that isn't a node (the Terraform provider) asks
+  the record's entry points for their roster over the admission handshake, which authenticates
+  both sides as for admission but registers nothing: readers don't show up in the roster or
+  the record.
 - **Expiry.** A node without a heartbeat for a day is removed. Its tombstone keeps its address,
   so it gets the same one back when it returns.
 
@@ -73,8 +77,9 @@ Two nodes behind different NATs don't connect to each other yet (see below).
 
 ## Installing
 
-Every release has static binaries and deb, rpm and apk packages (amd64, arm64). The packages
-install a systemd unit (an OpenRC service on Alpine) that reads its settings from
+Every release has static binaries and deb, rpm and apk packages (amd64, arm64), holding the
+daemon (`underlayd`) and the [command line](#command-line) (`underlay`). The packages install a
+systemd unit (an OpenRC service on Alpine) that reads its settings from
 `/etc/underlay/underlay.conf`. The service is not enabled on install; set the join token, then:
 
 ```sh
@@ -93,7 +98,7 @@ The deb and apk packages aren't signed yet, so Alpine needs `apk add --allow-unt
 
 ## Running
 
-`underlay` is a daemon without a command line. Everything comes from environment variables
+`underlayd` is a daemon without a command line. Everything comes from environment variables
 (cloud-init writes them to the systemd unit's `EnvironmentFile`); it needs `CAP_NET_ADMIN`.
 
 | Variable                                               | Default               |                                                                                |
@@ -114,17 +119,93 @@ locals { underlay_token = "ul2:${random_bytes.underlay.base64}:100.64.0.0/10" }
 ```
 
 To see what a node is doing, look at the kernel (`wg show underlay0`, `ip addr show underlay0`)
-and the daemon's log.
+and the daemon's log; to see what the cluster thinks, `underlay roster`.
 
-| Port  | Protocol | Where               | Open to                                                                   |
-| ----- | -------- | ------------------- | ------------------------------------------------------------------------- |
-| 51820 | UDP      | every node          | everyone (WireGuard ignores unauthenticated packets)                      |
-| 51821 | TCP      | every node          | everyone (admission; answers token holders only, rate limited per source) |
-| 51822 | TCP      | mesh addresses only | nothing outside the mesh                                                  |
+| Port  | Protocol | Where               | Open to                                                                            |
+| ----- | -------- | ------------------- | ---------------------------------------------------------------------------------- |
+| 51820 | UDP      | every node          | everyone (WireGuard ignores unauthenticated packets)                               |
+| 51821 | TCP      | every node          | everyone (admission and roster reads; token holders only, rate limited per source) |
+| 51822 | TCP      | mesh addresses only | nothing outside the mesh                                                           |
 
 The default mesh range is `100.64.0.0/10` (carrier-grade NAT space, as Tailscale uses): it
 doesn't overlap k3s (`10.42.0.0/16`, `10.43.0.0/16`) or common provider private networks. A node
 whose own network uses that range needs another one.
+
+## Command line
+
+`underlay` reads a cluster from the shell without joining it, the way the
+[Terraform provider](#terraform-provider) does: it needs the join token, but not WireGuard, root
+or a running daemon, so it works from a laptop as well as from a node. It builds for Linux, macOS
+and Windows.
+
+```sh
+export UNDERLAY_JOIN_TOKEN=ul2:...      # or --join-token-file PATH (- for stdin); never an argument
+underlay roster                         # NAME  MESH IP  HEARTBEAT  ADDRESSES
+underlay roster --all --json            # removed members too; one JSON object per member
+underlay reachable --port 6443 staging-cp-0 staging-cp-1 staging-cp-2
+                                        # the first public address of the first that accepts a
+                                        # TCP connection on 6443; exits with 1 if none does
+ssh "root@$(underlay reachable -p 22 staging-cp-0 staging-cp-1)"
+```
+
+`--json` gives the fields of the provider's `members` (below). `--dht-bootstrap` (or
+`UNDERLAY_DHT_BOOTSTRAP`) points it at a private DHT, `--timeout` bounds the query and the
+probing together (seconds, 30 by default).
+
+## Terraform provider
+
+`terraform-provider-underlay` reads a cluster from Terraform or OpenTofu without joining it,
+from anywhere the cluster's public nodes can be reached: say, to find a control plane node to
+point the `kubernetes` provider at, or the mesh address a node will get before it exists.
+
+```hcl
+terraform {
+  required_providers {
+    underlay = { source = "planemgr/underlay" }
+  }
+}
+
+provider "underlay" {
+  dht_bootstrap = []                    # optional, like UNDERLAY_DHT_BOOTSTRAP
+}
+
+ephemeral "underlay_roster" "mesh" {
+  join_token = local.underlay_token     # sensitive
+  # Optional: also return the first of these names, in order, with a public address that
+  # accepts a TCP connection on probe_port. Only a connect: nothing is assumed about what
+  # listens there.
+  probe_names = ["staging-cp-0", "staging-cp-1", "staging-cp-2"]
+  probe_port  = 6443
+  timeout     = "30s"                   # for the query and the probing together
+}
+
+ephemeral.underlay_roster.mesh.members["staging-cp-0"]
+# {
+#   name, mesh_ip, probe, first_seen, generation, removed, heartbeat, endpoints_at,
+#   wg_key    = "<base64>",
+#   endpoints = ["46.225.52.122:51820", ...],   # as the node reports them
+#   addresses = ["46.225.52.122", ...],         # the same, port stripped, public ones first
+# }
+ephemeral.underlay_roster.mesh.first_reachable                   # "46.225.52.122", or null
+
+provider::underlay::address(cidr, name)   # the mesh address underlay gives name (probe 0)
+```
+
+`members` holds every name the cluster knows, removed ones included (`removed = true`); its
+timestamps are Unix milliseconds, except `heartbeat` (Unix seconds). The roster is an ephemeral
+resource, so it never lands in state or plan files, and it is read again on every plan and
+apply; it needs Terraform 1.10 or OpenTofu 1.11. Rosters from every entry point that answers
+within a second of the first are merged, so one node with a stale view doesn't decide the
+answer.
+
+Every release has the provider for Linux, macOS and Windows as registry-style zips with
+GPG-signed checksums. Until it is on a registry, put the zip for your platform, as it is, in
+Terraform's local mirror, and `terraform init` finds it there:
+
+```sh
+dir=~/.terraform.d/plugins/registry.terraform.io/planemgr/underlay   # OpenTofu: registry.opentofu.org
+mkdir -p "$dir" && cp terraform-provider-underlay_0.1.0_linux_amd64.zip "$dir/"
+```
 
 ## Development
 
@@ -133,11 +214,22 @@ docker run --rm -v "$PWD":/src -w /src rust:1.97-slim-trixie cargo test
 e2e/docker/test.sh   # end to end: 3 public nodes, 2 behind a NAT router, one joining late
 ```
 
-The end-to-end test runs on a private DHT (`examples/dht_node.rs`) and covers the full mesh
+The workspace has one crate per thing it ships, around the protocol library:
+
+| Crate                                | What                                                                                                          |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `crates/underlay`                    | the protocol library, builds anywhere: token, record, roster, admission, query                                |
+| `crates/underlayd`                   | the daemon (Linux only): the node, netlink, WireGuard, the mesh API                                           |
+| `crates/underlay-cli`                | the `underlay` command                                                                                        |
+| `crates/terraform-provider-underlay` | the provider; it speaks Terraform's plugin protocol (`proto/`, compiled at build time, without protoc) itself |
+
+Dependency versions live in the root `Cargo.toml` (`[workspace.dependencies]`) only.
+
+The end-to-end test runs on a private DHT (`crates/underlay/examples/dht_node.rs`) and covers the full mesh
 (including NAT to NAT on a shared LAN), daemon restarts keeping keys and tunnels, reboots with new
-keys keeping their addresses, joining while a node is down, and the whole cluster rebooting at
-once. It uses kernel WireGuard, so it needs a Docker host whose kernel
+keys keeping their addresses, joining while a node is down, the whole cluster rebooting at once,
+and Terraform and the CLI reading the roster. It uses kernel WireGuard, so it needs a Docker host whose kernel
 has it.
 
-`src/net.rs` and `src/netlink.rs` (the netlink request loop, from its `netlink-request` crate)
+`crates/underlayd/src/net.rs` and `crates/underlayd/src/netlink.rs` (the netlink request loop, from its `netlink-request` crate)
 are adapted from innernet (MIT).

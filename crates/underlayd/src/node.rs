@@ -27,15 +27,16 @@ use tokio::sync::Notify;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
-use crate::endpoints::{has_public, is_public};
+use underlay::admission;
+use underlay::endpoints::{has_public, is_public};
+use underlay::proto::{AdmissionRequest, AdmissionResponse, ApiRequest, ApiResponse, Query, QueryResponse};
+use underlay::record::{Discovery, EntryPoint, MAX_ENTRY_POINTS};
+use underlay::roster::{Claim, Member, Roster};
+use underlay::token::JoinToken;
+use underlay::util::{PrivateKey, PubKey, now_millis, now_secs};
+
 use crate::net::InterfaceName;
-use crate::proto::{AdmissionRequest, AdmissionResponse, ApiRequest, ApiResponse};
-use crate::record::{Discovery, EntryPoint, MAX_ENTRY_POINTS};
-use crate::roster::{Claim, Member, Roster};
-use crate::token::JoinToken;
-use crate::util::{PubKey, now_millis, now_secs};
-use crate::wg::PrivateKey;
-use crate::{admission, api, wg};
+use crate::{api, wg};
 
 /// At most this many local addresses are reported per node
 const MAX_ENDPOINTS: usize = 8;
@@ -127,13 +128,12 @@ pub async fn run(s: Settings) -> Result<()> {
             .await
             .context("binding the admission port")?,
     };
-    let admitter = node.clone();
     tokio::spawn(admission::serve(
         listener,
         node.private_key.0,
         node.s.token.clone(),
         node.s.admission_per_minute,
-        move |req, from| admitter.admit(req, from),
+        node.clone(),
     ));
 
     let any = match node.s.token.mesh_cidr {
@@ -262,45 +262,6 @@ impl Node {
             return Err(e);
         }
         Ok(())
-    }
-
-    // Admission
-
-    fn admit(&self, req: AdmissionRequest, from: SocketAddr) -> AdmissionResponse {
-        let refuse = |reason: String| {
-            warn!("refused admission of {:?} from {from}: {reason}", req.name);
-            AdmissionResponse::Refused { reason }
-        };
-        if req.wg_key == self.public_key || req.name == self.s.name {
-            return refuse("that is this node".into());
-        }
-
-        let now = now_millis();
-        let mut inner = self.lock();
-        let Some(admitter) = self.me(&inner) else {
-            drop(inner);
-            return refuse("this node isn't a member yet".into());
-        };
-        let previous = inner.roster.get(&req.name).filter(|m| !m.removed).map(|m| m.wg_key);
-        let endpoints = req.endpoints.into_iter().take(MAX_ENDPOINTS).collect();
-        let claim = Claim { name: &req.name, wg_key: req.wg_key, endpoints, hint: req.hint };
-        match inner.roster.admit(claim, self.s.token.mesh_cidr, now, self.s.timings.cooldown) {
-            Ok(member) => {
-                drop(inner);
-                match previous {
-                    Some(key) if key == member.wg_key => debug!("{} is already a member", member.name),
-                    Some(_) => info!("{} rejoined with a new key at {} (from {from})", member.name, member.mesh_ip),
-                    None => info!("admitted {} as {} (from {from})", member.name, member.mesh_ip),
-                }
-                self.wake.notify_one();
-                self.push(vec![member.clone()]);
-                AdmissionResponse::Accepted { member, admitter }
-            }
-            Err(r) => {
-                drop(inner);
-                refuse(r.to_string())
-            }
-        }
     }
 
     /// Tells every other member about `changed`, in the background
@@ -638,5 +599,57 @@ impl Node {
         self.discovery.publish(&others).await?;
         debug!("published the cluster record ({} entry points)", others.len());
         Ok(())
+    }
+}
+
+impl admission::Handler for Node {
+    fn admit(&self, req: AdmissionRequest, from: SocketAddr) -> AdmissionResponse {
+        let refuse = |reason: String| {
+            warn!("refused admission of {:?} from {from}: {reason}", req.name);
+            AdmissionResponse::Refused { reason }
+        };
+        if req.wg_key == self.public_key || req.name == self.s.name {
+            return refuse("that is this node".into());
+        }
+
+        let now = now_millis();
+        let mut inner = self.lock();
+        let Some(admitter) = self.me(&inner) else {
+            drop(inner);
+            return refuse("this node isn't a member yet".into());
+        };
+        let previous = inner.roster.get(&req.name).filter(|m| !m.removed).map(|m| m.wg_key);
+        let endpoints = req.endpoints.into_iter().take(MAX_ENDPOINTS).collect();
+        let claim = Claim { name: &req.name, wg_key: req.wg_key, endpoints, hint: req.hint };
+        match inner.roster.admit(claim, self.s.token.mesh_cidr, now, self.s.timings.cooldown) {
+            Ok(member) => {
+                drop(inner);
+                match previous {
+                    Some(key) if key == member.wg_key => debug!("{} is already a member", member.name),
+                    Some(_) => info!("{} rejoined with a new key at {} (from {from})", member.name, member.mesh_ip),
+                    None => info!("admitted {} as {} (from {from})", member.name, member.mesh_ip),
+                }
+                self.wake.notify_one();
+                self.push(vec![member.clone()]);
+                AdmissionResponse::Accepted { member, admitter }
+            }
+            Err(r) => {
+                drop(inner);
+                refuse(r.to_string())
+            }
+        }
+    }
+
+    /// Reads to token holders that don't join, so they leave no entry in the roster
+    fn query(&self, query: Query, from: SocketAddr) -> QueryResponse {
+        let Query::Roster = query;
+        let inner = self.lock();
+        if self.me(&inner).is_none() {
+            return QueryResponse::Refused { reason: "this node isn't a member yet".into() };
+        }
+        let members = inner.roster.to_vec();
+        drop(inner);
+        debug!("answered a roster query from {from}");
+        QueryResponse::Roster { members }
     }
 }

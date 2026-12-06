@@ -1,0 +1,26 @@
+[package]
+name = "underlayd"
+description = "The underlay daemon: a WireGuard mesh with pkarr-based discovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ipnet.workspace = true
+libc.workspace = true
+rand.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+underlay.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-packet-core.workspace = true
+netlink-packet-generic.workspace = true
+netlink-packet-route.workspace = true
+netlink-packet-wireguard.workspace = true
+netlink-sys.workspace = true

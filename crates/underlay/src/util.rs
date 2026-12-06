@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
@@ -41,5 +42,19 @@ impl<'de> Deserialize<'de> for PubKey {
         let raw = STANDARD.decode(s).map_err(serde::de::Error::custom)?;
         let key = <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| serde::de::Error::custom("key must be 32 bytes"))?;
         Ok(Self(key))
+    }
+}
+
+/// A WireGuard private key
+#[derive(Clone)]
+pub struct PrivateKey(pub [u8; 32]);
+
+impl PrivateKey {
+    pub fn generate() -> Self {
+        Self(StaticSecret::from(rand::random::<[u8; 32]>()).to_bytes())
+    }
+
+    pub fn public(&self) -> PubKey {
+        PubKey(PublicKey::from(&StaticSecret::from(self.0)).to_bytes())
     }
 }

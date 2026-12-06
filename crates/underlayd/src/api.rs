@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use crate::proto::{ApiRequest, ApiResponse, IO_TIMEOUT, read_json, write_json};
+use underlay::proto::{ApiRequest, ApiResponse, IO_TIMEOUT, read_json, write_json};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 

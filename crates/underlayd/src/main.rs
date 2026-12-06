@@ -1,23 +1,16 @@
-//! underlay: a WireGuard mesh between nodes on any network, found through the Mainline DHT.
+//! underlayd: the underlay daemon.
 //!
 //! A daemon without a command line: it is configured through environment variables (cloud-init
 //! writes them to the systemd unit's environment file) and does everything else on its own.
 //! See README.md for the design.
 
 #[cfg(not(target_os = "linux"))]
-compile_error!("underlay manages kernel WireGuard through netlink and only runs on Linux");
+compile_error!("underlayd manages kernel WireGuard through netlink and only runs on Linux");
 
-mod admission;
 mod api;
-mod endpoints;
 mod net;
 mod netlink;
 mod node;
-mod proto;
-mod record;
-mod roster;
-mod token;
-mod util;
 mod wg;
 
 use std::env;
@@ -28,8 +21,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 
+use underlay::roster;
+use underlay::token::JoinToken;
+
 use crate::node::{Settings, Timings};
-use crate::token::JoinToken;
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -38,7 +33,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info,mainline=warn,pkarr=warn,netlink_packet_route=error".into()),
         )
         .init();
-    tracing::info!("underlay {}", env!("CARGO_PKG_VERSION"));
+    tracing::info!("underlayd {}", env!("CARGO_PKG_VERSION"));
     let settings = settings()?;
     tokio::runtime::Runtime::new()?.block_on(node::run(settings))
 }

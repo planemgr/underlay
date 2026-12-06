@@ -12,7 +12,12 @@ description: WireGuard mesh underlay with pkarr-based discovery
 license: Apache-2.0
 
 contents:
-  - src: ${BINARY}
+  - src: ${DAEMON}
+    dst: /usr/bin/underlayd
+    expand: true
+    file_info:
+      mode: 0755
+  - src: ${CLI}
     dst: /usr/bin/underlay
     expand: true
     file_info:
