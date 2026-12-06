@@ -77,6 +77,18 @@ pub enum AdmissionMessage {
     Query(Query),
 }
 
+impl AdmissionMessage {
+    /// Reads a message as `Deserialize` does, with an error that names what is wrong with it:
+    /// the untagged enum's own says only that no variant matched
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).context("malformed admission message")?;
+        match value.get("query") {
+            Some(_) => Ok(Self::Query(serde_json::from_value(value).context("malformed query")?)),
+            None => Ok(Self::Admission(serde_json::from_value(value).context("malformed admission request")?)),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ApiRequest {
     /// Here are members (all of ours, or the ones that just changed); send yours back
@@ -136,5 +148,43 @@ mod tests {
         assert!(matches!(serde_json::from_slice(&query).unwrap(), AdmissionMessage::Query(Query::Roster)));
         // What a node that predates queries makes of one: a malformed request, which it drops
         assert!(serde_json::from_slice::<AdmissionRequest>(&query).is_err());
+    }
+
+    #[test]
+    fn admission_messages_read_as_derived() {
+        let req = AdmissionRequest {
+            name: "w-0".into(),
+            wg_key: PubKey([1; 32]),
+            endpoints: vec!["203.0.113.1:51820".parse().unwrap()],
+            hint: Some((5, 1_000)),
+        };
+        let bytes = serde_json::to_vec(&req).unwrap();
+        assert!(
+            matches!(AdmissionMessage::from_slice(&bytes).unwrap(), AdmissionMessage::Admission(r) if r.hint == req.hint)
+        );
+        assert!(matches!(
+            AdmissionMessage::from_slice(br#"{"query":"roster"}"#).unwrap(),
+            AdmissionMessage::Query(Query::Roster)
+        ));
+    }
+
+    #[test]
+    fn malformed_admission_messages_say_what_is_wrong() {
+        let mut req = serde_json::to_value(AdmissionRequest {
+            name: "w-0".into(),
+            wg_key: PubKey([1; 32]),
+            endpoints: vec![],
+            hint: None,
+        })
+        .unwrap();
+        req["endpoints"] = serde_json::json!(["nope"]);
+        let err = format!("{:#}", AdmissionMessage::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap_err());
+        assert!(err.starts_with("malformed admission request: invalid socket address"), "{err}");
+
+        let err = format!("{:#}", AdmissionMessage::from_slice(br#"{"name":"w-0"}"#).unwrap_err());
+        assert!(err.contains("missing field `wg_key`"), "{err}");
+        let err = format!("{:#}", AdmissionMessage::from_slice(br#"{"query":"everything"}"#).unwrap_err());
+        assert!(err.starts_with("malformed query: unknown variant `everything`"), "{err}");
+        assert!(AdmissionMessage::from_slice(b"not json").is_err());
     }
 }
