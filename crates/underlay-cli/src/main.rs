@@ -68,10 +68,12 @@ enum Command {
     },
 }
 
+/// A node name as the daemon reads UNDERLAY_NAME
 fn node_name(name: &str) -> Result<String, String> {
-    match valid_name(name) {
-        true => Ok(name.to_string()),
-        false => Err("node names are DNS labels: lowercase letters, digits and dashes".into()),
+    let name = name.trim().to_lowercase();
+    match valid_name(&name) {
+        true => Ok(name),
+        false => Err("node names are DNS labels: letters, digits and dashes".into()),
     }
 }
 
@@ -228,6 +230,7 @@ mod tests {
     #[test]
     fn names_are_checked() {
         assert!(node_name("cp-0").is_ok());
+        assert_eq!(node_name("Staging-CP-0").unwrap(), "staging-cp-0");
         assert!(node_name("CP 0").is_err());
     }
 
