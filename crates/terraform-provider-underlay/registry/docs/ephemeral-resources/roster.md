@@ -52,7 +52,8 @@ locals {
   connection is made; nothing is assumed about what listens there.
 - `probe_port` (Number) The TCP port to probe, required with `probe_names`.
 - `timeout` (String) How long reading the roster and probing may take together, like `"30s"`
-  (the default), `"2m"` or `"1m30s"`, at most a day.
+  (the default), `"2m"` or `"1m30s"`, at most a day. The units are Go's: `ns`, `us` (or `µs`),
+  `ms`, `s`, `m` and `h`.
 
 ### Read-Only
 
