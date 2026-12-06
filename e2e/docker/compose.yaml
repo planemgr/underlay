@@ -3,7 +3,7 @@
 #   internet 198.51.100.0/24 ("public": a documentation range, so it counts as public)
 #     dht    .2   private Mainline DHT the nodes bootstrap from
 #     pub0-2 .10-.12  nodes with a public address
-#     pub3   .13  joins late (test step 4)
+#     pub3   .13  joins late (test step 4), without publishing (UNDERLAY_PUBLISH=false)
 #     tf     .20  runs Terraform with the provider (test step 6), which reads the roster without joining
 #     cli    .21  runs the CLI (test step 7), which does the same from the shell
 #     router .254 NATs the LAN below
@@ -67,6 +67,9 @@ services:
     <<: *node
     hostname: pub3
     profiles: [late]
+    environment:
+      <<: *env
+      UNDERLAY_PUBLISH: "false"
     networks:
       internet: { ipv4_address: 198.51.100.13 }
 

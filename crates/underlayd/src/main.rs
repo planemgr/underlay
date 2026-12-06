@@ -82,6 +82,7 @@ fn settings() -> Result<Settings> {
         api_port: var("API_PORT", 51822)?,
         dht_bootstrap: list("DHT_BOOTSTRAP")?,
         advertise,
+        publish: var("PUBLISH", true)?,
         timings: Timings {
             gossip: secs("GOSSIP_SECS", 30)?,
             record: secs("RECORD_SECS", 120)?,
