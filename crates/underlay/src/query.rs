@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use tokio::net::TcpStream;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::admission;
 use crate::endpoints::is_public;
@@ -27,6 +27,9 @@ const GRACE: Duration = Duration::from_secs(1);
 /// How long one reachability probe waits for a connection. Across the internet one takes well
 /// under a second; this leaves room for two retransmitted SYNs (at one and three seconds).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one address of an entry point gets before the next is tried alongside it: room for
+/// the handshake and answer over a long round trip, short next to the read timeouts callers set
+const STAGGER: Duration = Duration::from_millis(500);
 
 /// The roster as the entry points in the cluster record know it, tombstones included
 pub async fn roster(discovery: &Discovery, token: &JoinToken) -> Result<Roster> {
@@ -73,12 +76,39 @@ pub async fn roster(discovery: &Discovery, token: &JoinToken) -> Result<Roster> 
 
 /// The roster from one entry point, at the first of its addresses that answers
 async fn ask(entry: &EntryPoint, token: &JoinToken) -> Result<Vec<Member>> {
+    ask_at(entry.admission_addrs(), entry.wg_key, token).await
+}
+
+/// The roster from the first of `addrs` (all one node's) that answers. As in Happy Eyeballs,
+/// the addresses are tried in order, each `STAGGER` after the last or as soon as it fails, so
+/// one that silently drops packets delays the answer by `STAGGER`, not by a whole timeout.
+async fn ask_at(addrs: Vec<SocketAddr>, wg_key: [u8; 32], token: &JoinToken) -> Result<Vec<Member>> {
+    let mut waiting = addrs.into_iter();
+    // Attempts still running when an answer arrives are aborted with the set
+    let mut attempts = JoinSet::new();
     let mut last_error = None;
-    for addr in entry.admission_addrs() {
-        match admission::query(addr, entry.wg_key, token, Query::Roster).await {
-            Ok(QueryResponse::Roster { members }) => return Ok(members),
-            Ok(QueryResponse::Refused { reason }) => bail!("refused: {reason}"),
-            Err(e) => last_error = Some(e),
+    loop {
+        if let Some(addr) = waiting.next() {
+            let token = token.clone();
+            attempts.spawn(async move { admission::query(addr, wg_key, &token, Query::Roster).await });
+        }
+        let finished = if waiting.len() == 0 {
+            match attempts.join_next().await {
+                Some(finished) => finished,
+                None => break,
+            }
+        } else {
+            match timeout(STAGGER, attempts.join_next()).await {
+                Ok(Some(finished)) => finished,
+                // Time to start the next address alongside
+                _ => continue,
+            }
+        };
+        match finished {
+            Ok(Ok(QueryResponse::Roster { members })) => return Ok(members),
+            Ok(Ok(QueryResponse::Refused { reason })) => bail!("refused: {reason}"),
+            Ok(Err(e)) => last_error = Some(e),
+            Err(e) => last_error = Some(e.into()),
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow!("no public endpoint")))
@@ -134,6 +164,46 @@ mod tests {
             endpoints: vec![endpoint.parse().unwrap()],
             endpoints_at: 0,
         }
+    }
+
+    /// Answers queries with one member
+    struct OneMember;
+
+    impl admission::Handler for OneMember {
+        fn admit(&self, _: crate::proto::AdmissionRequest, _: SocketAddr) -> crate::proto::AdmissionResponse {
+            unreachable!()
+        }
+
+        fn query(&self, _: Query, _: SocketAddr) -> QueryResponse {
+            QueryResponse::Roster { members: vec![member_at("node-0", "203.0.113.1:51820")] }
+        }
+    }
+
+    /// A port nothing listens on
+    async fn closed_port() -> SocketAddr {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap()
+    }
+
+    #[tokio::test]
+    async fn ask_doesnt_wait_out_an_address_that_never_answers() {
+        let token = crate::token::test_token();
+        let private = crate::util::PrivateKey::generate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answers = listener.local_addr().unwrap();
+        tokio::spawn(admission::serve(listener, private.0, token.clone(), 60, std::sync::Arc::new(OneMember)));
+        // Takes the connection (into its backlog) but never says a word, like a node behind a
+        // firewall that drops packets would never answer either
+        let stalls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let started = Instant::now();
+        let addrs = vec![stalls.local_addr().unwrap(), closed_port().await, answers];
+        let members = ask_at(addrs, private.public().0, &token).await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+
+        let err = ask_at(vec![closed_port().await], private.public().0, &token).await.unwrap_err();
+        assert!(format!("{err:#}").contains("connecting to"), "{err:#}");
+        drop(stalls);
     }
 
     #[tokio::test]
