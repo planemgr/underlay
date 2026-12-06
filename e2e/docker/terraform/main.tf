@@ -55,7 +55,7 @@ resource "terraform_data" "roster" {
       condition = (
         local.members["pub0"].addresses[0] == "198.51.100.10" &&
         local.members["pub0"].endpoints[0] == "198.51.100.10:51820" &&
-        local.members["nat0"].addresses == ["192.168.50.10"] &&
+        local.members["nat0"].addresses == tolist(["192.168.50.10"]) &&
         length(local.members["pub0"].wg_key) == 44
       )
       error_message = "A member's endpoints or addresses aren't what the node has."
