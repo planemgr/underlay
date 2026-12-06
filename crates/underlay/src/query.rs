@@ -45,7 +45,11 @@ pub async fn roster(discovery: &Discovery, token: &JoinToken) -> Result<Roster> 
         let token = token.clone();
         asking.spawn(async move { (entry.name.clone(), ask(&entry, &token).await) });
     }
+    gather(asking).await
+}
 
+/// The entry points' answers merged: all of them, or what arrived within `GRACE` of the first
+async fn gather(mut asking: JoinSet<(String, Result<Vec<Member>>)>) -> Result<Roster> {
     let mut roster = Roster::default();
     let mut errors = Vec::new();
     let mut until = None;
@@ -58,14 +62,16 @@ pub async fn roster(discovery: &Discovery, token: &JoinToken) -> Result<Roster> 
             None => asking.join_next().await,
         };
         let Some(joined) = next else { break };
-        match joined? {
-            (_, Ok(members)) => {
+        match joined {
+            Ok((_, Ok(members))) => {
                 for m in &members {
                     roster.merge_member(m);
                 }
                 until.get_or_insert_with(|| Instant::now() + GRACE);
             }
-            (name, Err(e)) => errors.push(format!("{name}: {e:#}")),
+            Ok((name, Err(e))) => errors.push(format!("{name}: {e:#}")),
+            // A panic asking one entry point costs only its answer
+            Err(e) => errors.push(format!("asking an entry point failed: {e}")),
         }
     }
     if until.is_none() {
@@ -204,6 +210,20 @@ mod tests {
         let err = ask_at(vec![closed_port().await], private.public().0, &token).await.unwrap_err();
         assert!(format!("{err:#}").contains("connecting to"), "{err:#}");
         drop(stalls);
+    }
+
+    #[tokio::test]
+    async fn gather_keeps_the_answers_when_a_task_fails() {
+        let mut asking = JoinSet::new();
+        asking.spawn(async { (String::from("node-0"), Ok(vec![member_at("node-0", "203.0.113.1:51820")])) });
+        asking.spawn(async { panic!("deserializing") });
+        assert!(gather(asking).await.unwrap().get("node-0").is_some());
+
+        let mut asking = JoinSet::new();
+        asking.spawn(async { (String::from("node-0"), Err(anyhow!("refused: nope"))) });
+        asking.spawn(async { panic!("deserializing") });
+        let err = format!("{:#}", gather(asking).await.unwrap_err());
+        assert!(err.contains("node-0: refused: nope") && err.contains("panicked"), "{err}");
     }
 
     #[tokio::test]
