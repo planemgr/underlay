@@ -99,7 +99,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     let token = join_token(cli.join_token_file.as_deref())?;
     let timeout = Duration::from_secs(cli.timeout);
     let deadline = Instant::now() + timeout;
-    let discovery = Discovery::new(token.clone(), &cli.dht_bootstrap)?;
+    let discovery = Discovery::new(token.clone(), &bootstrap_nodes(&cli.dht_bootstrap))?;
     let roster = timeout_at(deadline, underlay::query::roster(&discovery, &token))
         .await
         .map_err(|_| anyhow!("no member answered within {timeout:?}"))?
@@ -130,6 +130,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
     }
+}
+
+/// The bootstrap nodes as the daemon reads UNDERLAY_DHT_BOOTSTRAP, so one underlay.conf serves both
+fn bootstrap_nodes(given: &[String]) -> Vec<String> {
+    given.iter().map(|node| node.trim()).filter(|node| !node.is_empty()).map(String::from).collect()
 }
 
 fn join_token(file: Option<&std::path::Path>) -> Result<JoinToken> {
@@ -230,6 +235,12 @@ mod tests {
     fn arguments_parse() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn bootstrap_nodes_read_as_the_daemon_reads_them() {
+        let cli = Cli::try_parse_from(["underlay", "--dht-bootstrap", "10.0.0.2:6881, 10.0.0.3:6881,", "roster"]);
+        assert_eq!(bootstrap_nodes(&cli.unwrap().dht_bootstrap), ["10.0.0.2:6881", "10.0.0.3:6881"]);
     }
 
     #[test]
