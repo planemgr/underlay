@@ -16,6 +16,9 @@ use underlay::roster::{Member, Roster, valid_name};
 use underlay::token::JoinToken;
 use underlay::util::now_secs;
 
+/// Far more than a read needs, and far from where adding it to the clock could overflow
+const MAX_TIMEOUT_SECS: u64 = 24 * 3600;
+
 /// Read an underlay cluster's roster without joining it.
 ///
 /// The join token is read from UNDERLAY_JOIN_TOKEN, or from --join-token-file. It is never taken
@@ -31,8 +34,8 @@ struct Cli {
     #[arg(long, global = true, env = "UNDERLAY_DHT_BOOTSTRAP", value_name = "HOST:PORT", value_delimiter = ',')]
     dht_bootstrap: Vec<String>,
 
-    /// Seconds to wait for the query, and the probing, altogether
-    #[arg(long, global = true, value_name = "SECS", default_value_t = 30)]
+    /// Seconds to wait for the query, and the probing, altogether (at most a day)
+    #[arg(long, global = true, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(..=MAX_TIMEOUT_SECS))]
     timeout: u64,
 
     #[command(subcommand)]
@@ -227,5 +230,12 @@ mod tests {
     fn arguments_parse() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn timeouts_are_bounded() {
+        assert!(Cli::try_parse_from(["underlay", "--timeout", "86400", "roster"]).is_ok());
+        assert!(Cli::try_parse_from(["underlay", "--timeout", "86401", "roster"]).is_err());
+        assert!(Cli::try_parse_from(["underlay", "--timeout", "10000000000000000000", "roster"]).is_err());
     }
 }

@@ -13,6 +13,8 @@ use crate::cty::Value;
 
 pub const TYPE_NAME: &str = "underlay_roster";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Far more than a read needs, and far from where adding it to the clock could overflow
+const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 /// A problem with one attribute of the configuration
 #[derive(Debug)]
@@ -84,6 +86,10 @@ impl Config {
         let timeout = match config.get("timeout") {
             Value::Null => Some(DEFAULT_TIMEOUT),
             Value::String(s) => match parse_duration(s) {
+                Some(d) if d > MAX_TIMEOUT => {
+                    problems.push(invalid("timeout", format!("{s:?} is longer than a day")));
+                    None
+                }
                 Some(d) if !d.is_zero() => Some(d),
                 _ => {
                     problems
@@ -174,7 +180,7 @@ fn parse_duration(s: &str) -> Option<Duration> {
             "h" => 3600.0,
             _ => return None,
         };
-        total += Duration::try_from_secs_f64(number * unit).ok()?;
+        total = total.checked_add(Duration::try_from_secs_f64(number * unit).ok()?)?;
         rest = &rest[unit_end..];
     }
     Some(total)
@@ -214,7 +220,8 @@ mod tests {
         assert_eq!(parse_duration("1m30s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_duration("1.5h"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
-        for bad in ["", "30", "s", "30x", "1m30", "-1s"] {
+        // Too long for a Duration, or only once added up
+        for bad in ["", "30", "s", "30x", "1m30", "-1s", "1e30h", "10000000000000000000s10000000000000000000s"] {
             assert_eq!(parse_duration(bad), None, "{bad}");
         }
     }
@@ -233,6 +240,8 @@ mod tests {
             ["probe_names", "probe_port"]
         );
         assert_eq!(problems(config(vec![("timeout", Value::string("soon"))])), ["timeout"]);
+        assert!(problems(config(vec![("timeout", Value::string("24h"))])).is_empty());
+        assert_eq!(problems(config(vec![("timeout", Value::string("3000000000000000h"))])), ["timeout"]);
         assert_eq!(problems(config(vec![("join_token", Value::string("ul2:nope"))])), ["join_token"]);
         // Unknown until apply: nothing to check yet
         assert!(Config::parse(&config(vec![("join_token", Value::Unknown)])).unwrap().is_none());
