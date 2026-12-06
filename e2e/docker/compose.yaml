@@ -120,6 +120,10 @@ services:
 
 networks:
   internet:
+    # Docker 28+ drops packets for this network's containers that arrive on another bridge, and
+    # with br_netfilter that includes the LAN's packets on their way to the router: let them be
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: nat-unprotected
     ipam:
       config: [{ subnet: 198.51.100.0/24, gateway: 198.51.100.1 }]
   lan:
