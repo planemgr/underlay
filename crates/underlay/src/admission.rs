@@ -29,8 +29,8 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use crate::proto::{
-    AdmissionMessage, AdmissionRequest, AdmissionResponse, IO_TIMEOUT, MAX_FRAME, Query, QueryResponse, read_frame,
-    write_frame,
+    ACCEPT_BACKOFF, AdmissionMessage, AdmissionRequest, AdmissionResponse, IO_TIMEOUT, MAX_FRAME, Query, QueryResponse,
+    read_frame, write_frame,
 };
 use crate::token::JoinToken;
 
@@ -160,6 +160,7 @@ pub async fn serve<H: Handler>(
             Ok(conn) => conn,
             Err(e) => {
                 warn!("admission accept failed: {e}");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
         };

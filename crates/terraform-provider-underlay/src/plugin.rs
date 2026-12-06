@@ -116,6 +116,7 @@ async fn accept(listener: TcpListener, acceptor: Option<TlsAcceptor>, incoming: 
             Ok(conn) => conn,
             Err(e) => {
                 warn!("accepting a connection failed: {e}");
+                tokio::time::sleep(underlay::proto::ACCEPT_BACKOFF).await;
                 continue;
             }
         };
