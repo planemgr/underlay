@@ -20,12 +20,13 @@ use netlink_packet_wireguard::{
     WireguardMessage, WireguardPeer, WireguardPeerAttribute, WireguardPeerFlags, WireguardTimeSpec,
 };
 use tracing::{debug, info};
-use x25519_dalek::{PublicKey, StaticSecret};
+
+use underlay::endpoints;
+use underlay::roster::Member;
+use underlay::util::{PrivateKey, PubKey};
 
 use crate::net::InterfaceName;
-use crate::roster::Member;
-use crate::util::PubKey;
-use crate::{endpoints, net, netlink};
+use crate::{net, netlink};
 
 /// Sessions rekey every two minutes while in use; older handshakes mean the session is gone
 pub const HANDSHAKE_FRESH: Duration = Duration::from_secs(180);
@@ -34,20 +35,6 @@ const NAT_KEEPALIVE: u16 = 25;
 /// Peer changes sent per netlink message. One peer is well under 200 bytes, so this stays far
 /// below the kernel's 8 KiB message buffer.
 const PEERS_PER_MESSAGE: usize = 16;
-
-/// A WireGuard private key
-#[derive(Clone)]
-pub struct PrivateKey(pub [u8; 32]);
-
-impl PrivateKey {
-    pub fn generate() -> Self {
-        Self(StaticSecret::from(rand::random::<[u8; 32]>()).to_bytes())
-    }
-
-    pub fn public(&self) -> PubKey {
-        PubKey(PublicKey::from(&StaticSecret::from(self.0)).to_bytes())
-    }
-}
 
 /// What the kernel reports about the interface
 pub struct Device {

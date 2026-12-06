@@ -54,11 +54,7 @@ impl JoinToken {
         let secret =
             <[u8; 32]>::try_from(secret.as_slice()).ok().context("the join token's secret must be 32 bytes")?;
         let mesh_cidr: IpNet = cidr.parse().context("the join token's mesh CIDR is invalid")?;
-        ensure!(mesh_cidr.trunc() == mesh_cidr, "the mesh CIDR {mesh_cidr} has host bits set");
-        ensure!(
-            mesh_cidr.max_prefix_len() - mesh_cidr.prefix_len() >= 8,
-            "the mesh CIDR {mesh_cidr} is too small; use /24 or larger"
-        );
+        check_mesh_cidr(mesh_cidr)?;
         Ok(Self { secret, mesh_cidr })
     }
 
@@ -85,6 +81,13 @@ impl JoinToken {
             .expect("32 bytes is a valid HKDF-SHA256 output length");
         out
     }
+}
+
+/// Whether `mesh` can be a mesh's address range
+pub fn check_mesh_cidr(mesh: IpNet) -> Result<()> {
+    ensure!(mesh.trunc() == mesh, "the mesh CIDR {mesh} has host bits set");
+    ensure!(mesh.max_prefix_len() - mesh.prefix_len() >= 8, "the mesh CIDR {mesh} is too small; use /24 or larger");
+    Ok(())
 }
 
 /// A fresh token, for tests

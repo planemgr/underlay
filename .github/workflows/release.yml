@@ -34,13 +34,13 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - run: cargo build --release --locked --target ${{ matrix.target }} --bin underlay
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p underlayd -p underlay-cli
 
       - name: Package
         run: |
           name=underlay-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/underlay README.md LICENSE THIRD-PARTY-LICENSES "$name/"
+          cp target/${{ matrix.target }}/release/{underlayd,underlay} README.md LICENSE THIRD-PARTY-LICENSES "$name/"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 
@@ -56,7 +56,8 @@ jobs:
       - name: Build deb, rpm and apk packages
         env:
           ARCH: ${{ matrix.arch }}
-          BINARY: target/${{ matrix.target }}/release/underlay
+          DAEMON: target/${{ matrix.target }}/release/underlayd
+          CLI: target/${{ matrix.target }}/release/underlay
         run: |
           export VERSION=${GITHUB_REF_NAME#v}
           mkdir dist
@@ -77,8 +78,78 @@ jobs:
             underlay*.rpm*
             underlay*.apk*
 
+  # What runs off the cluster, on every platform:
+  # - the Terraform provider, packaged as registries want it: one zip per platform holding
+  #   terraform-provider-underlay_v<version>, and signed checksums (made in the release job);
+  # - the CLI on its own (on Linux it is also in the tarball and the packages above).
+  portable:
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, platform: linux_amd64 }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, platform: linux_arm64 }
+          - { target: x86_64-apple-darwin, runner: macos-15, platform: darwin_amd64 }
+          - { target: aarch64-apple-darwin, runner: macos-15, platform: darwin_arm64 }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025, platform: windows_amd64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      # aws-lc's assembly on x86_64 Windows, without installing NASM
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - run: rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: portable-${{ matrix.target }}
+
+      - run: >-
+          cargo build --release --locked --target ${{ matrix.target }}
+          -p terraform-provider-underlay -p underlay-cli
+
+      - name: Package the provider
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          ext=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
+          mkdir pkg
+          cp "target/${{ matrix.target }}/release/terraform-provider-underlay$ext" \
+            "pkg/terraform-provider-underlay_v${version}$ext"
+          cp LICENSE THIRD-PARTY-LICENSES pkg/
+          zip=terraform-provider-underlay_${version}_${{ matrix.platform }}.zip
+          cd pkg
+          if command -v zip >/dev/null; then zip -q "../$zip" ./*; else 7z a -tzip -bd "../$zip" ./* >/dev/null; fi
+
+      - name: Package the CLI
+        run: |
+          name=underlay-cli-${GITHUB_REF_NAME}-${{ matrix.target }}
+          mkdir "$name"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/${{ matrix.target }}/release/underlay.exe README.md LICENSE THIRD-PARTY-LICENSES "$name/"
+            7z a -tzip -bd "$name.zip" "$name" >/dev/null
+            archive=$name.zip
+          else
+            cp target/${{ matrix.target }}/release/underlay README.md LICENSE THIRD-PARTY-LICENSES "$name/"
+            tar -czf "$name.tar.gz" "$name"
+            archive=$name.tar.gz
+          fi
+          sha256sum "$archive" > "$archive.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: portable-${{ matrix.platform }}
+          path: |
+            terraform-provider-underlay_*.zip
+            underlay-cli-*
+
   release:
-    needs: build
+    needs: [build, portable]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -87,7 +158,27 @@ jobs:
         with:
           merge-multiple: true
 
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes underlay*
+      # What a provider registry checks a download against: the zips' checksums, signed
+      - name: Sign the provider's checksums
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          base=terraform-provider-underlay_${GITHUB_REF_NAME#v}
+          echo '{"version":1,"metadata":{"protocol_versions":["6.0"]}}' > "${base}_manifest.json"
+          sha256sum "${base}"_*.zip "${base}_manifest.json" > "${base}_SHA256SUMS"
+          test -n "$GPG_PRIVATE_KEY" || { echo "::error::GPG_PRIVATE_KEY secret is not set"; exit 1; }
+          umask 077
+          printf '%s' "$GPG_PASSPHRASE" > "$RUNNER_TEMP/passphrase"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback \
+            --passphrase-file "$RUNNER_TEMP/passphrase" --import
+          gpg --batch --pinentry-mode loopback --passphrase-file "$RUNNER_TEMP/passphrase" \
+            --detach-sign "${base}_SHA256SUMS"
+          rm -f "$RUNNER_TEMP/passphrase"
+
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes \
+            underlay* terraform-provider-underlay_*
         env:
           GH_TOKEN: ${{ github.token }}
 
