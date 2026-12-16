@@ -25,5 +25,6 @@ tracing.workspace = true
 x25519-dalek.workspace = true
 
 [dev-dependencies]
+mainline.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber.workspace = true

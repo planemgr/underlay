@@ -729,9 +729,10 @@ impl admission::Handler for Node {
 
 /// The record with our entry `own` in it, for a node that publishes: `None` when it lists us as
 /// we are and our entry is fresh enough, or when it has no room for us. Room is what one record
-/// [`fits`]: long names leave room for fewer. Entry points that went stale or rejoined under a
-/// new key (`live` are the members we know of) are dropped on the way. Once listed we keep our
-/// place: if our entry grows, entry points we don't know to be members make room first.
+/// [`fits`]: long names leave room for fewer. Entry points that went stale (or are stamped far
+/// ahead, see [`EntryPoint::is_fresh`]) or rejoined under a new key (`live` are the members we
+/// know of) are dropped on the way. Once listed we keep our place: if our entry grows, entry
+/// points we don't know to be members make room first.
 fn with_us(
     entries: &[EntryPoint],
     own: EntryPoint,
@@ -749,6 +750,8 @@ fn with_us(
         Some(e) => {
             *e != EntryPoint { updated: e.updated, ..own.clone() }
                 || now.saturating_sub(e.updated) >= ttl.as_secs() / 3
+                // Stamped far ahead: our clock went back, and other nodes would drop it
+                || !e.is_fresh(now, ttl)
                 || others.len() + 1 != entries.len()
         }
         None => fits(&[others.as_slice(), std::slice::from_ref(&own)].concat()),
@@ -886,6 +889,21 @@ mod tests {
         // Restarted with another admission port
         let moved = EntryPoint { admission_port: 51822, ..entry("cp-1", 2, NOW + 1) };
         assert_eq!(with_us(&entries, moved.clone(), &[], NOW + 1, TTL).unwrap(), [entry("cp-0", 1, NOW), moved]);
+    }
+
+    #[test]
+    fn entries_stamped_far_ahead_count_as_stale() {
+        let ahead = NOW + 24 * 60 * 60;
+        // Another node's clock runs a day ahead: its entry would stay until then, gone or not
+        let entries = [entry("cp-0", 1, ahead), entry("cp-1", 2, NOW)];
+        let record = with_us(&entries, entry("cp-2", 3, NOW), &[], NOW, TTL).unwrap();
+        assert_eq!(record, [entry("cp-1", 2, NOW), entry("cp-2", 3, NOW)]);
+        let entries = [entry("cp-0", 1, ahead), entry("worker-0", 2, NOW)];
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        // Ours, from before our clock went back: refreshed, before other nodes drop it
+        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, ahead)];
+        let record = with_us(&entries, entry("cp-1", 2, NOW), &[], NOW, TTL).unwrap();
+        assert_eq!(record, [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW)]);
     }
 
     #[test]

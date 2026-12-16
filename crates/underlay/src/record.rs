@@ -6,6 +6,7 @@
 //! fresh; whoever publishes merges into the latest version.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -15,9 +16,10 @@ use chacha20poly1305::aead::{Aead, Generate, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use pkarr::dns::Name;
 use pkarr::dns::rdata::{RData, TXT};
-use pkarr::{Client, Keypair, ResolvePolicy, SignedPacket};
+use pkarr::{Client, Keypair, ResolvePolicy, SignedPacket, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::roster::MAX_CLOCK_SKEW;
 use crate::token::JoinToken;
 
 const RECORD_NAME: &str = "_underlay";
@@ -47,8 +49,11 @@ impl EntryPoint {
         self.endpoints.iter().map(|e| SocketAddr::new(e.ip(), self.admission_port)).collect()
     }
 
+    /// Whether it was refreshed within `ttl` before `now`. One stamped more than
+    /// [`MAX_CLOCK_SKEW`] after `now` isn't: its node's clock runs ahead (or ours went back), and
+    /// it would otherwise stay fresh until that time came, long after its node is gone.
     pub fn is_fresh(&self, now: u64, ttl: Duration) -> bool {
-        now.saturating_sub(self.updated) < ttl.as_secs()
+        self.updated.saturating_sub(now) <= MAX_CLOCK_SKEW.as_secs() && now.saturating_sub(self.updated) < ttl.as_secs()
     }
 }
 
@@ -62,6 +67,8 @@ struct RecordBody {
 pub struct Discovery {
     client: Client,
     token: JoinToken,
+    /// The timestamp of the latest record seen, read or published: microseconds, 0 before any
+    latest: AtomicU64,
 }
 
 impl Discovery {
@@ -72,37 +79,52 @@ impl Discovery {
             builder.bootstrap(bootstrap);
         }
         let client = builder.build().context("starting the DHT client")?;
-        Ok(Self { client, token })
+        Ok(Self { client, token, latest: AtomicU64::new(0) })
     }
 
     /// The entry points in the latest record, or none if there is no record
     pub async fn resolve(&self) -> Result<Vec<EntryPoint>> {
         match self.client.resolve(&self.token.cluster_key(), ResolvePolicy::NetworkOnly).await {
-            Ok(packet) => decode(&packet, &self.token),
+            Ok(packet) => {
+                self.latest.fetch_max(packet.timestamp().as_u64(), Ordering::Relaxed);
+                decode(&packet, &self.token)
+            }
             Err(pkarr::errors::ResolveError::NotFound) => Ok(vec![]),
             Err(e) => Err(e).context("resolving the cluster record"),
         }
     }
 
+    /// Publishes a record of `entry_points`, stamped after the latest one seen. The timestamp is
+    /// the record's sequence number on the DHT, and DHT nodes (and pkarr's cache) refuse one
+    /// stamped earlier than what they hold: stamped by our clock alone, one record from a clock
+    /// running ahead would lock every other node out until that time came.
     pub async fn publish(&self, entry_points: &[EntryPoint]) -> Result<()> {
-        let packet = encode(entry_points, &self.token)?;
+        let timestamp = next_timestamp(self.latest.load(Ordering::Relaxed), Timestamp::now());
+        let packet = encode(entry_points, &self.token, timestamp)?;
         self.client.publish(&packet).await.context("publishing the cluster record")?;
+        self.latest.fetch_max(timestamp.as_u64(), Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// The timestamp of a record that follows one stamped `latest`: `now`, unless that isn't later
+fn next_timestamp(latest: u64, now: Timestamp) -> Timestamp {
+    now.max(Timestamp::from(latest) + 1)
 }
 
 /// Whether one record can hold these entry points: at most [`MAX_ENTRY_POINTS`], in one
 /// packet. The packet's size doesn't depend on the keys, so any will do to find out.
 pub fn fits(entry_points: &[EntryPoint]) -> bool {
-    entry_points.len() <= MAX_ENTRY_POINTS && seal(entry_points, [0; 32], &Keypair::from_secret_key(&[0; 32])).is_ok()
+    let keypair = Keypair::from_secret_key(&[0; 32]);
+    entry_points.len() <= MAX_ENTRY_POINTS && seal(entry_points, [0; 32], &keypair, Timestamp::from(0)).is_ok()
 }
 
-fn encode(entry_points: &[EntryPoint], token: &JoinToken) -> Result<SignedPacket> {
-    seal(entry_points, token.record_key(), &token.cluster_keypair())
+fn encode(entry_points: &[EntryPoint], token: &JoinToken, timestamp: Timestamp) -> Result<SignedPacket> {
+    seal(entry_points, token.record_key(), &token.cluster_keypair(), timestamp)
 }
 
-/// The record, encrypted with `key` and signed with `keypair`
-fn seal(entry_points: &[EntryPoint], key: [u8; 32], keypair: &Keypair) -> Result<SignedPacket> {
+/// The record, encrypted with `key`, stamped `timestamp` and signed with `keypair`
+fn seal(entry_points: &[EntryPoint], key: [u8; 32], keypair: &Keypair, timestamp: Timestamp) -> Result<SignedPacket> {
     let body = RecordBody { version: RECORD_VERSION, entry_points: entry_points.to_vec() };
     let plain = postcard::to_stdvec(&body)?;
     let cipher = XChaCha20Poly1305::new(&key.into());
@@ -114,6 +136,7 @@ fn seal(entry_points: &[EntryPoint], key: [u8; 32], keypair: &Keypair) -> Result
     let txt = TXT::try_from(text.as_str())?;
     SignedPacket::builder()
         .txt(Name::new_unchecked(RECORD_NAME), txt, RECORD_TTL)
+        .timestamp(timestamp)
         .sign(keypair)
         .context("signing the cluster record (too many entry points for one packet?)")
 }
@@ -165,7 +188,7 @@ mod tests {
     fn round_trip() {
         let token = token();
         let entry_points = vec![entry_point("cp-0", 1), entry_point("cp-1", 2)];
-        let packet = encode(&entry_points, &token).unwrap();
+        let packet = encode(&entry_points, &token, Timestamp::now()).unwrap();
         assert_eq!(decode(&packet, &token).unwrap(), entry_points);
         // Another cluster's token can't read it
         assert!(decode(&packet, &self::token()).is_err());
@@ -182,7 +205,7 @@ mod tests {
         let entry_points: Vec<_> =
             (0..MAX_ENTRY_POINTS as u8).map(|i| entry_point(&format!("staging-worker-{i}"), i)).collect();
         assert!(fits(&entry_points));
-        encode(&entry_points, &token).unwrap();
+        encode(&entry_points, &token, Timestamp::now()).unwrap();
         // The ones MAX_ENTRY_POINTS promises
         assert!(fits(&named(MAX_ENTRY_POINTS, 36)));
         assert!(fits(&named(4, 63)));
@@ -199,12 +222,64 @@ mod tests {
     }
 
     #[test]
+    fn entries_stamped_far_ahead_are_stale() {
+        let ttl = Duration::from_secs(3600);
+        let now = 1_800_000_000;
+        let at = |updated| EntryPoint { updated, ..entry_point("cp-0", 1) };
+        assert!(at(now).is_fresh(now, ttl));
+        assert!(at(now - ttl.as_secs() + 1).is_fresh(now, ttl));
+        assert!(!at(now - ttl.as_secs()).is_fresh(now, ttl));
+        // A little ahead is a clock running a little fast
+        assert!(at(now + MAX_CLOCK_SKEW.as_secs()).is_fresh(now, ttl));
+        // Further ahead, it would stay fresh until then, gone or not
+        assert!(!at(now + MAX_CLOCK_SKEW.as_secs() + 1).is_fresh(now, ttl));
+        assert!(!at(u64::MAX).is_fresh(now, ttl));
+    }
+
+    #[test]
+    fn records_follow_the_latest_one_seen() {
+        let now = Timestamp::from(1_800_000_000_000_000);
+        // None seen, or an older one
+        assert_eq!(next_timestamp(0, now), now);
+        assert_eq!(next_timestamp(now.as_u64() - 1, now), now);
+        // Stamped by a clock running ahead, or by ours before it went back
+        assert_eq!(next_timestamp(now.as_u64(), now), now + 1);
+        let a_year_ahead = now.as_u64() + YEAR_MICROS;
+        assert_eq!(next_timestamp(a_year_ahead, now).as_u64(), a_year_ahead + 1);
+        assert_eq!(next_timestamp(u64::MAX, now).as_u64(), u64::MAX);
+    }
+
+    const YEAR_MICROS: u64 = 365 * 24 * 60 * 60 * 1_000_000;
+
+    /// A record stamped by a clock a year ahead doesn't lock other nodes out of the record
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_from_the_future_doesnt_freeze_the_record() {
+        let testnet = mainline::Testnet::builder(5).bind_address(std::net::Ipv4Addr::LOCALHOST).build().unwrap();
+        let token = token();
+        let ahead = Discovery::new(token.clone(), &testnet.bootstrap).unwrap();
+        let packet = encode(&[entry_point("ahead", 1)], &token, Timestamp::now() + YEAR_MICROS).unwrap();
+        ahead.client.publish(&packet).await.unwrap();
+
+        let other = Discovery::new(token, &testnet.bootstrap).unwrap();
+        assert_eq!(other.resolve().await.unwrap(), [entry_point("ahead", 1)]);
+        other.publish(&[entry_point("other", 2)]).await.unwrap();
+        assert_eq!(other.resolve().await.unwrap(), [entry_point("other", 2)]);
+        // And again, on top of its own
+        other.publish(&[entry_point("other", 2), entry_point("third", 3)]).await.unwrap();
+        assert_eq!(ahead.resolve().await.unwrap(), [entry_point("other", 2), entry_point("third", 3)]);
+    }
+
+    #[test]
     fn fits_agrees_with_encode() {
         let token = token();
         for count in 1..=MAX_ENTRY_POINTS {
             for len in [8, 30, 36, 37, 45, 58, 59, 63] {
                 let entry_points = named(count, len);
-                assert_eq!(fits(&entry_points), encode(&entry_points, &token).is_ok(), "{count} x {len}");
+                assert_eq!(
+                    fits(&entry_points),
+                    encode(&entry_points, &token, Timestamp::now()).is_ok(),
+                    "{count} x {len}"
+                );
             }
         }
     }
