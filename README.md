@@ -6,7 +6,7 @@ DHT ([pkarr](https://github.com/pubky/pkarr)), so there is no DNS zone, coordina
 account to set up: a node needs the cluster's join token and nothing else. The kernel does the
 WireGuard; `underlay` only decides who peers with whom and at which address.
 
-Linux only (kernel WireGuard over netlink). Status: draft.
+Linux 5.0 or later only (kernel WireGuard over netlink). Status: draft.
 
 ## How it works
 
@@ -92,7 +92,10 @@ Two nodes behind different NATs don't connect to each other yet (see below).
 Every release has static binaries and deb, rpm and apk packages (amd64, arm64), holding the
 daemon (`underlayd`) and the [command line](#command-line) (`underlay`). The packages install a
 systemd unit (an OpenRC service on Alpine) that reads its settings from
-`/etc/underlay/underlay.conf`. The service is not enabled on install; set the join token, then:
+`/etc/underlay/underlay.conf`. The daemon needs Linux 5.0 or later with WireGuard in the kernel
+(built in from 5.6, backported to some older ones such as Ubuntu 20.04's 5.4); on older kernels,
+such as RHEL 8's 4.18 and Debian 10's 4.19, it exits at startup. The service is not enabled on
+install; set the join token, then:
 
 ```sh
 systemctl enable --now underlay                          # Debian, Ubuntu, Fedora, RHEL, SUSE

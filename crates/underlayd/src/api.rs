@@ -73,7 +73,8 @@ where
 }
 
 /// Listens on `addr`, accepting connections that came in through the interface at `index` only.
-/// Bound by index, not by name, so that `index` is the one the listener has.
+/// Bound by index, not by name, so that `index` is the one the listener has. That takes
+/// SO_BINDTOIFINDEX, from Linux 5.0, the oldest kernel underlayd supports.
 fn bind(addr: SocketAddr, interface: &InterfaceName, index: NonZeroU32) -> Result<TcpListener> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;

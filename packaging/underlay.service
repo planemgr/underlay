@@ -10,7 +10,7 @@ ExecStart=/usr/bin/underlayd
 Restart=always
 RestartSec=1
 # Netlink for the WireGuard interface, and CAP_NET_RAW for binding the API's sockets to it on
-# kernels before 5.7
+# Linux 5.0 to 5.6 (underlayd needs 5.0 or later)
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=yes
