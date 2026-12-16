@@ -112,6 +112,19 @@ pub fn set_up(interface: &InterfaceName, mtu: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `interface` is set up (`ip link set up`)
+pub fn is_up(interface: &InterfaceName) -> io::Result<bool> {
+    let mut message = LinkMessage::default();
+    message.header.index = if_nametoindex(interface)?;
+    let responses = netlink::route(RouteNetlinkMessage::GetLink(message), NLM_F_REQUEST | NLM_F_ACK)?;
+    Ok(responses.into_iter().any(|response| {
+        matches!(
+            response.payload,
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)) if link.header.flags.contains(LinkFlags::Up)
+        )
+    }))
+}
+
 fn address_message(interface: &InterfaceName, addr: IpNet) -> io::Result<AddressMessage> {
     let index = if_nametoindex(interface)?;
     let (family, attributes) = match addr {

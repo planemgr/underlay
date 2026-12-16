@@ -95,9 +95,18 @@ impl Interface {
         Ok(())
     }
 
-    /// Whether the interface exists and carries `addr`, as the kernel says now
-    pub fn has_address(&self, addr: IpNet) -> bool {
-        net::interface_addrs(&self.name).is_ok_and(|addrs| addrs.contains(&addr))
+    /// What the interface lost of what [`Interface::set_address`] gave it, as the kernel says
+    /// now: None while it is up with `addr`. A link set down keeps its IPv4 address, but not the
+    /// prefix route that brings the mesh to it.
+    pub fn fault(&self, addr: IpNet) -> Option<String> {
+        if !net::interface_addrs(&self.name).is_ok_and(|addrs| addrs.contains(&addr)) {
+            return Some(format!("lost its address {addr}"));
+        }
+        // Not knowing reads as down: setting the interface up again tells why
+        if !net::is_up(&self.name).unwrap_or(false) {
+            return Some("is down".into());
+        }
+        None
     }
 
     /// The key and peer addresses an interface left by an earlier run holds, which survive a

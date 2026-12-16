@@ -37,7 +37,8 @@ anyway; the design doesn't try to defend against token holders.
   then pulls the whole roster from it over the tunnel.
 - **Gossip.** Every interval each node exchanges rosters with one random peer over the mesh,
   which delivers whatever a push missed, and carries heartbeats and endpoint changes. The mesh
-  API is bound to the WireGuard interface, so the caller's mesh address is its identity.
+  API is bound to the WireGuard interface, so the caller's mesh address is its identity; calls
+  to it are bound there too, and never leave the host outside a tunnel.
 - **The roster** is a mergeable set: per name, the identity (key, address, removal) is
   last-writer-wins by the changing node's clock, heartbeats only grow, removals are tombstones.
   Nodes converge without a leader or consensus.

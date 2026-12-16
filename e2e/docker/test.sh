@@ -2,7 +2,8 @@
 # End-to-end test of the topology in compose.yaml:
 #   1. every node reaches every other node's mesh address, NATed ones included
 #   2. a restarted daemon keeps the node's key and tunnels
-#   3. a node whose interface address, or the whole interface, is taken away sets it up again
+#   3. a node whose interface address, link or whole interface is taken away sets it up again,
+#      and no mesh API call leaves a node outside the tunnel meanwhile
 #   4. rebooted nodes (new keys) rejoin with their old mesh addresses
 #   5. with a node down, the mesh keeps working and a new node still joins (one that doesn't publish)
 #   6. after every node reboots at once, the cluster forms again with the same addresses
@@ -160,19 +161,35 @@ wait_full_mesh "${NODES[@]}"
 same_keys "$before_keys" pub1 nat1
 same_addresses "$before" "${NODES[@]}"
 
-echo "== 3. an address taken away"
+echo "== 3. an address, a link and an interface taken away"
+# Without the mesh's route, a mesh API call has to fail, not leave by the default route: every
+# node drops and counts any that does
+leak_rule=(OUTPUT ! -o underlay0 -d 100.64.0.0/10 -p tcp --dport 51822 -j DROP)
+for n in "${NODES[@]}"; do compose exec -T "$n" iptables -I "${leak_rule[@]}"; done
 compose exec -T pub2 ip addr flush dev underlay0
 wait_full_mesh "${NODES[@]}"
 same_addresses "$before" "${NODES[@]}"
 compose logs --no-log-prefix pub2 2>/dev/null | grep -q "lost its address" ||
   fail "pub2 came back without noticing its address was gone"
 echo "  pub2 set its address up again"
+# Set down, the interface keeps its IPv4 address, but the route that brings the mesh to it goes
+compose exec -T pub0 ip link set underlay0 down
+wait_full_mesh "${NODES[@]}"
+compose logs --no-log-prefix pub0 2>/dev/null | grep -q "underlay0 is down" ||
+  fail "pub0 came back without noticing its interface was down"
+echo "  pub0 set its interface up again"
 # Created again, the interface has a new index: pings get through, but a mesh API still bound to
 # the old one would refuse every connection
 compose exec -T pub1 ip link del underlay0
 wait_full_mesh "${NODES[@]}"
 same_addresses "$before" "${NODES[@]}"
 wait_api_open pub1 "${NODES[@]}"
+for n in "${NODES[@]}"; do
+  leaked=$(compose exec -T "$n" iptables -L OUTPUT -n -v -x | awk '/dpt:51822/ { print $1 }')
+  [ "$leaked" = 0 ] || fail "$n sent $leaked mesh API packets outside the tunnel"
+  compose exec -T "$n" iptables -D "${leak_rule[@]}"
+done
+echo "  no mesh API call left a node outside the tunnel"
 
 echo "== 4. reboots"
 compose restart nat0 pub0

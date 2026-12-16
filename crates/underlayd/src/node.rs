@@ -254,11 +254,14 @@ impl Node {
         let me = self.me(&inner).expect("checked above");
 
         let address = IpNet::new(me.mesh_ip, mesh.prefix_len())?;
-        // Asked of the kernel every time: anything outside the daemon (`ip addr flush`, deleting
-        // the interface) can take the address away
-        if inner.address != Some(address) || !inner.iface.has_address(address) {
-            if inner.address == Some(address) {
-                warn!("interface {} lost its address {address}; setting it up again", self.s.interface);
+        // Asked of the kernel every time: anything outside the daemon (`ip addr flush`, `ip link
+        // set down`, deleting the interface) can take the address or the link away, and the mesh
+        // is only routed to the interface while it is up with its address
+        let set_up_before = inner.address == Some(address);
+        let fault = if set_up_before { inner.iface.fault(address) } else { None };
+        if !set_up_before || fault.is_some() {
+            if let Some(fault) = fault {
+                warn!("interface {} {fault}; setting it up again", self.s.interface);
             }
             inner.iface.configure(&self.private_key, self.s.listen_port)?;
             inner.iface.set_address(address, self.s.mtu)?;
@@ -289,11 +292,11 @@ impl Node {
                 .map(|m| m.mesh_ip)
                 .collect()
         };
-        let port = self.s.api_port;
+        let (port, interface) = (self.s.api_port, self.s.interface);
         for ip in targets {
             let request = ApiRequest::Sync { members: changed.clone() };
             tokio::spawn(async move {
-                if let Err(e) = api::call(SocketAddr::new(ip, port), &request).await {
+                if let Err(e) = api::call(SocketAddr::new(ip, port), interface, &request).await {
                     debug!("pushing to {ip} failed: {e:#}");
                 }
             });
@@ -569,7 +572,8 @@ impl Node {
     /// One roster exchange with the node at `ip`
     async fn sync_with(&self, ip: IpAddr) -> Result<()> {
         let members = self.lock().roster.to_vec();
-        match api::call(SocketAddr::new(ip, self.s.api_port), &ApiRequest::Sync { members }).await? {
+        let addr = SocketAddr::new(ip, self.s.api_port);
+        match api::call(addr, self.s.interface, &ApiRequest::Sync { members }).await? {
             ApiResponse::Sync { members } => {
                 let changed = self.merge_received(&mut self.lock().roster, &members, ip);
                 if changed {

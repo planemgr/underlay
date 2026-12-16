@@ -3,6 +3,11 @@
 //! The listener is bound to the WireGuard interface, so a request can only arrive through a
 //! tunnel, and the kernel only accepts a packet from a peer's allowed address: the source
 //! address *is* the caller's authenticated identity.
+//!
+//! Calls are bound to it too: the tunnel is also all that vouches for the node answering one.
+//! The mesh is only routed to the interface while it is up with its address; without that
+//! route, an unbound call would leave the host by another one (the default route) in the clear,
+//! and take whatever answers there for a member.
 
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
@@ -11,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -113,10 +118,19 @@ where
     }
 }
 
-pub async fn call(addr: SocketAddr, request: &ApiRequest) -> Result<ApiResponse> {
+/// Sends `request` to the mesh API at `addr` through `interface`, and no other way
+pub async fn call(addr: SocketAddr, interface: InterfaceName, request: &ApiRequest) -> Result<ApiResponse> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }?;
+    // By name, so each call takes the interface as it is now: one created again has a new index
+    socket
+        .bind_device(Some(interface.as_str().as_bytes()))
+        .with_context(|| format!("binding to device {interface}"))?;
     // Over a live tunnel a connection is up in a round trip; a peer that's down shouldn't hold
     // up trying the next one for the whole request timeout
-    let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let mut stream = timeout(CONNECT_TIMEOUT, socket.connect(addr))
         .await
         .with_context(|| format!("connecting to {addr} timed out"))?
         .with_context(|| format!("connecting to {addr}"))?;
