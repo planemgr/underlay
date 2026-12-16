@@ -7,6 +7,7 @@ use std::ffi::c_char;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use ipnet::IpNet;
@@ -66,11 +67,15 @@ impl fmt::Debug for InterfaceName {
     }
 }
 
+/// The kernel's index for the interface. An interface deleted and created again under the same
+/// name gets a new one.
+pub fn index(interface: &InterfaceName) -> io::Result<NonZeroU32> {
+    NonZeroU32::new(unsafe { libc::if_nametoindex(interface.as_ptr()) })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("couldn't find interface '{interface}'")))
+}
+
 fn if_nametoindex(interface: &InterfaceName) -> io::Result<u32> {
-    match unsafe { libc::if_nametoindex(interface.as_ptr()) } {
-        0 => Err(io::Error::new(io::ErrorKind::NotFound, format!("couldn't find interface '{interface}'"))),
-        index => Ok(index),
-    }
+    index(interface).map(NonZeroU32::get)
 }
 
 pub fn exists(interface: &InterfaceName) -> bool {

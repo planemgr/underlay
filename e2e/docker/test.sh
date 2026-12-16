@@ -2,7 +2,7 @@
 # End-to-end test of the topology in compose.yaml:
 #   1. every node reaches every other node's mesh address, NATed ones included
 #   2. a restarted daemon keeps the node's key and tunnels
-#   3. a node whose interface address is taken away sets it up again
+#   3. a node whose interface address, or the whole interface, is taken away sets it up again
 #   4. rebooted nodes (new keys) rejoin with their old mesh addresses
 #   5. with a node down, the mesh keeps working and a new node still joins (one that doesn't publish)
 #   6. after every node reboots at once, the cluster forms again with the same addresses
@@ -96,6 +96,28 @@ wait_full_mesh() {
   echo "  full mesh: $*"
 }
 
+# Whether every node in "$@" but $1 can connect to $1's mesh API
+api_open() {
+  local to=$1 ip a
+  shift
+  ip=$(mesh_ip "$to")
+  [ -n "$ip" ] || return 1
+  for a in "$@"; do
+    [ "$a" != "$to" ] || continue
+    compose exec -T "$a" timeout 3 bash -c "exec 3<>/dev/tcp/$ip/51822" 2>/dev/null ||
+      { echo "  $a -> $to's mesh API ($ip) not yet"; return 1; }
+  done
+}
+
+wait_api_open() {
+  local deadline=$((SECONDS + ${TIMEOUT:-180}))
+  until api_open "$@"; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "$1's mesh API isn't reachable from every one of ${*:2}"
+    sleep 3
+  done
+  echo "  every node reaches $1's mesh API"
+}
+
 same_addresses() {
   local before=$1
   shift
@@ -145,6 +167,12 @@ same_addresses "$before" "${NODES[@]}"
 compose logs --no-log-prefix pub2 2>/dev/null | grep -q "lost its address" ||
   fail "pub2 came back without noticing its address was gone"
 echo "  pub2 set its address up again"
+# Created again, the interface has a new index: pings get through, but a mesh API still bound to
+# the old one would refuse every connection
+compose exec -T pub1 ip link del underlay0
+wait_full_mesh "${NODES[@]}"
+same_addresses "$before" "${NODES[@]}"
+wait_api_open pub1 "${NODES[@]}"
 
 echo "== 4. reboots"
 compose restart nat0 pub0

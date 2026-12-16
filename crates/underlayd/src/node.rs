@@ -149,9 +149,10 @@ pub async fn run(s: Settings) -> Result<()> {
         IpNet::V4(_) => IpAddr::from([0u8; 4]),
         IpNet::V6(_) => IpAddr::from([0u8; 16]),
     };
-    let listener = api::bind(SocketAddr::new(any, node.s.api_port), node.s.interface.as_str())?;
     let handler = node.clone();
-    tokio::spawn(api::serve(listener, move |req, from| handler.handle_api(req, from)));
+    let mut api = api::Server::start(SocketAddr::new(any, node.s.api_port), node.s.interface, move |req, from| {
+        handler.handle_api(req, from)
+    })?;
 
     let n = node.clone();
     tokio::spawn(async move {
@@ -165,6 +166,10 @@ pub async fn run(s: Settings) -> Result<()> {
         loop {
             if let Err(e) = n.reconcile() {
                 warn!("reconcile failed: {e:#}");
+            }
+            // Reconcile creates a deleted interface again, under a new index
+            if let Err(e) = api.follow_interface() {
+                warn!("moving the mesh API to the new interface failed: {e:#}");
             }
             tokio::select! {
                 _ = sleep(n.s.timings.tick) => {}

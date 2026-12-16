@@ -5,35 +5,88 @@
 //! address *is* the caller's authenticated identity.
 
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use underlay::proto::{ACCEPT_BACKOFF, ApiRequest, ApiResponse, IO_TIMEOUT, read_json, write_json};
 
+use crate::net::{self, InterfaceName};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Listens on `addr`, accepting connections that came in through `interface` only
-pub fn bind(addr: SocketAddr, interface: &str) -> Result<TcpListener> {
+/// The mesh API listener. The kernel binds a socket to an interface by index, and an interface
+/// deleted and created again gets a new one, so a listener left on the old index would refuse
+/// every connection: [`Server::follow_interface`] binds it to the new one.
+pub struct Server<F> {
+    addr: SocketAddr,
+    interface: InterfaceName,
+    handler: Arc<F>,
+    /// The index the listener is bound to
+    index: NonZeroU32,
+    accepting: JoinHandle<()>,
+}
+
+impl<F> Server<F>
+where
+    F: Fn(ApiRequest, IpAddr) -> ApiResponse + Send + Sync + 'static,
+{
+    /// Serves on `addr`, through `interface` only, which has to exist
+    pub fn start(addr: SocketAddr, interface: InterfaceName, handler: F) -> Result<Self> {
+        let index = net::index(&interface).with_context(|| format!("binding the mesh API to {interface}"))?;
+        let handler = Arc::new(handler);
+        let listener = bind(addr, &interface, index)?;
+        let accepting = tokio::spawn(serve(listener, handler.clone()));
+        Ok(Self { addr, interface, handler, index, accepting })
+    }
+
+    /// Binds the listener again if the interface was deleted and created again since it was bound
+    pub fn follow_interface(&mut self) -> Result<()> {
+        // Gone: nothing to bind to until reconcile creates it again
+        let Ok(index) = net::index(&self.interface) else {
+            return Ok(());
+        };
+        if index == self.index {
+            return Ok(());
+        }
+        // The old listener keeps the port until its task stops, but on another interface index,
+        // which the kernel lets the two share
+        let listener = bind(self.addr, &self.interface, index)?;
+        self.accepting.abort();
+        self.accepting = tokio::spawn(serve(listener, self.handler.clone()));
+        self.index = index;
+        info!("interface {} was created again; the mesh API listens on it now", self.interface);
+        Ok(())
+    }
+}
+
+/// Listens on `addr`, accepting connections that came in through the interface at `index` only.
+/// Bound by index, not by name, so that `index` is the one the listener has.
+fn bind(addr: SocketAddr, interface: &InterfaceName, index: NonZeroU32) -> Result<TcpListener> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
-    socket.bind_device(Some(interface.as_bytes())).with_context(|| format!("binding to device {interface}"))?;
+    match addr {
+        SocketAddr::V4(_) => socket.bind_device_by_index_v4(Some(index)),
+        SocketAddr::V6(_) => socket.bind_device_by_index_v6(Some(index)),
+    }
+    .with_context(|| format!("binding to device {interface}"))?;
     socket.bind(&addr.into()).with_context(|| format!("binding the mesh API to {addr}"))?;
     socket.listen(128)?;
     socket.set_nonblocking(true)?;
     Ok(TcpListener::from_std(socket.into())?)
 }
 
-pub async fn serve<F>(listener: TcpListener, handler: F)
+async fn serve<F>(listener: TcpListener, handler: Arc<F>)
 where
     F: Fn(ApiRequest, IpAddr) -> ApiResponse + Send + Sync + 'static,
 {
-    let handler = Arc::new(handler);
     loop {
         let (mut stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
