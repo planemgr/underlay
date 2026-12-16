@@ -163,7 +163,8 @@ jobs:
           name: portable-${{ matrix.platform }}
           path: |
             terraform-provider-underlay_*.zip
-            underlay-cli-*
+            underlay-cli-*.tar.gz*
+            underlay-cli-*.zip*
 
   release:
     needs: [build, portable]
