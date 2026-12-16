@@ -58,10 +58,11 @@ anyway; the design doesn't try to defend against token holders.
   point only there, so a node with several public addresses of a family, some of them
   firewalled, should name a reachable one in `UNDERLAY_ADVERTISE`: advertised addresses come
   first. Members still dial each other at all of them. Nodes with a public address add
-  themselves while there's room and refresh their entry; stale ones drop out. When no member
-  answers a joining node with a public address, it starts the cluster itself (seeds it). If two
-  nodes seed at once, each finds the other in the record, asks it for admission and the
-  rosters merge. A node with `UNDERLAY_PUBLISH=false` (a Kubernetes worker, say, so only
+  themselves while there's room and refresh their entry; stale ones drop out. Stale is by when
+  a node saw an entry refreshed, not by the entry's timestamp, so clocks that disagree don't
+  push live entry points out. When no member answers a joining node with a public address, it
+  starts the cluster itself (seeds it). If two nodes seed at once, each finds the other in the
+  record, asks it for admission and the rosters merge. A node with `UNDERLAY_PUBLISH=false` (a Kubernetes worker, say, so only
   control plane nodes are listed) joins through the record but never lists itself or seeds: it
   waits for a node that publishes, and takes its own entry out of the record unless it is the
   last fresh one.

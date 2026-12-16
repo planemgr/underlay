@@ -5,6 +5,7 @@
 //! Nodes with a public address add themselves while the list is short, and keep their entry
 //! fresh; whoever publishes merges into the latest version.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,7 +20,6 @@ use pkarr::dns::rdata::{RData, TXT};
 use pkarr::{Client, Keypair, ResolvePolicy, SignedPacket, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::roster::MAX_CLOCK_SKEW;
 use crate::token::JoinToken;
 
 const RECORD_NAME: &str = "_underlay";
@@ -48,12 +48,57 @@ impl EntryPoint {
     pub fn admission_addrs(&self) -> Vec<SocketAddr> {
         self.endpoints.iter().map(|e| SocketAddr::new(e.ip(), self.admission_port)).collect()
     }
+}
 
-    /// Whether it was refreshed within `ttl` before `now`. One stamped more than
-    /// [`MAX_CLOCK_SKEW`] after `now` isn't: its node's clock runs ahead (or ours went back), and
-    /// it would otherwise stay fresh until that time came, long after its node is gone.
-    pub fn is_fresh(&self, now: u64, ttl: Duration) -> bool {
-        self.updated.saturating_sub(now) <= MAX_CLOCK_SKEW.as_secs() && now.saturating_sub(self.updated) < ttl.as_secs()
+/// When this node saw each entry point refreshed, by its own clock. Entry points are stamped by
+/// their nodes' clocks, and ours may be ahead of theirs or behind by any amount. Judged by our
+/// clock, a node running behind would take every other entry point as stamped ahead and drop
+/// them all from the record, and a node running ahead would take them all as long stale. Yet an
+/// entry point stamped ahead can't count as fresh by its stamp: it would stay fresh until that
+/// time came, long after its node is gone. So an entry point ages from when we see its stamp
+/// change. Its stamp counts only when we first see it, and only to make it older: as old as
+/// its stamp says if that is in our past, else just refreshed.
+#[derive(Debug, Default)]
+pub struct Sightings(HashMap<[u8; 32], Sighting>);
+
+#[derive(Debug)]
+struct Sighting {
+    /// The latest stamp seen
+    updated: u64,
+    /// When it was refreshed, by our clock
+    refreshed: u64,
+    /// When a record last listed it, by our clock
+    listed: u64,
+}
+
+impl Sightings {
+    /// Notes the entry points of a record read at `now`. One left out of the record is forgotten
+    /// `ttl` later: until then, if its node adds it back with a later stamp, it counts as
+    /// refreshed then, whatever the stamp.
+    pub fn note(&mut self, entries: &[EntryPoint], now: u64, ttl: Duration) {
+        for e in entries {
+            let refreshed = self.refreshed(e, now);
+            let updated = self.0.get(&e.wg_key).map_or(e.updated, |s| s.updated.max(e.updated));
+            self.0.insert(e.wg_key, Sighting { updated, refreshed, listed: now });
+        }
+        self.0.retain(|_, s| now.saturating_sub(s.listed) < ttl.as_secs());
+    }
+
+    /// Whether `e` was refreshed within `ttl` before `now`, as we saw it. One not noted yet is
+    /// judged as if noted at `now`.
+    pub fn is_fresh(&self, e: &EntryPoint, now: u64, ttl: Duration) -> bool {
+        now.saturating_sub(self.refreshed(e, now)) < ttl.as_secs()
+    }
+
+    /// When `e` was refreshed, by our clock
+    fn refreshed(&self, e: &EntryPoint, now: u64) -> u64 {
+        match self.0.get(&e.wg_key) {
+            // Unchanged, or an older copy of it (from a DHT node that missed later records)
+            Some(s) if e.updated <= s.updated => s.refreshed,
+            // Stamped later: its node refreshed it since
+            Some(_) => now,
+            None => e.updated.min(now),
+        }
     }
 }
 
@@ -221,19 +266,89 @@ mod tests {
         assert!(fits(&(0..5).map(gke).collect::<Vec<_>>()));
     }
 
+    const TTL: Duration = Duration::from_secs(3600);
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 24 * 60 * 60;
+
+    fn stamped(updated: u64) -> EntryPoint {
+        EntryPoint { updated, ..entry_point("cp-0", 1) }
+    }
+
     #[test]
-    fn entries_stamped_far_ahead_are_stale() {
-        let ttl = Duration::from_secs(3600);
-        let now = 1_800_000_000;
-        let at = |updated| EntryPoint { updated, ..entry_point("cp-0", 1) };
-        assert!(at(now).is_fresh(now, ttl));
-        assert!(at(now - ttl.as_secs() + 1).is_fresh(now, ttl));
-        assert!(!at(now - ttl.as_secs()).is_fresh(now, ttl));
-        // A little ahead is a clock running a little fast
-        assert!(at(now + MAX_CLOCK_SKEW.as_secs()).is_fresh(now, ttl));
-        // Further ahead, it would stay fresh until then, gone or not
-        assert!(!at(now + MAX_CLOCK_SKEW.as_secs() + 1).is_fresh(now, ttl));
-        assert!(!at(u64::MAX).is_fresh(now, ttl));
+    fn a_stamp_in_our_past_ages_an_entry_point() {
+        let ttl = TTL.as_secs();
+        let mut seen = Sightings::default();
+        seen.note(&[stamped(NOW - ttl + 1)], NOW, TTL);
+        assert!(seen.is_fresh(&stamped(NOW - ttl + 1), NOW, TTL));
+        assert!(!seen.is_fresh(&stamped(NOW - ttl + 1), NOW + 1, TTL));
+        // One not noted is judged the same
+        let none = Sightings::default();
+        assert!(none.is_fresh(&stamped(NOW - ttl + 1), NOW, TTL));
+        assert!(!none.is_fresh(&stamped(NOW - ttl), NOW, TTL));
+    }
+
+    #[test]
+    fn a_stamp_ahead_of_us_ages_from_when_we_saw_it() {
+        let ttl = TTL.as_secs();
+        // Its node's clock runs a day ahead, or ours a day behind: we can't tell which
+        let ahead = stamped(NOW + DAY);
+        let mut seen = Sightings::default();
+        seen.note(std::slice::from_ref(&ahead), NOW, TTL);
+        assert!(seen.is_fresh(&ahead, NOW, TTL));
+        // Left as it is, it goes stale like any other, not a day later
+        seen.note(std::slice::from_ref(&ahead), NOW + ttl - 1, TTL);
+        assert!(seen.is_fresh(&ahead, NOW + ttl - 1, TTL));
+        assert!(!seen.is_fresh(&ahead, NOW + ttl, TTL));
+
+        // Refreshed by its node, it stays fresh
+        let mut seen = Sightings::default();
+        seen.note(std::slice::from_ref(&ahead), NOW, TTL);
+        let refreshed = stamped(NOW + DAY + ttl / 3);
+        seen.note(std::slice::from_ref(&refreshed), NOW + ttl / 3, TTL);
+        assert!(seen.is_fresh(&refreshed, NOW + ttl, TTL));
+        assert!(!seen.is_fresh(&refreshed, NOW + ttl / 3 + ttl, TTL));
+    }
+
+    #[test]
+    fn a_refresh_we_saw_counts_whatever_the_stamp() {
+        let ttl = TTL.as_secs();
+        // Its node's clock runs two hours behind ours: by its stamp, stale when we first see it
+        let behind = |at: u64| stamped(at - 2 * ttl);
+        let mut seen = Sightings::default();
+        seen.note(&[behind(NOW)], NOW, TTL);
+        assert!(!seen.is_fresh(&behind(NOW), NOW, TTL));
+        // So we drop it, and its node adds it back
+        seen.note(&[], NOW + 120, TTL);
+        seen.note(&[behind(NOW + 120)], NOW + 240, TTL);
+        assert!(seen.is_fresh(&behind(NOW + 120), NOW + 240 + ttl - 1, TTL));
+        assert!(!seen.is_fresh(&behind(NOW + 120), NOW + 240 + ttl, TTL));
+    }
+
+    #[test]
+    fn an_older_copy_is_no_refresh() {
+        let ttl = TTL.as_secs();
+        let mut seen = Sightings::default();
+        seen.note(&[stamped(NOW)], NOW, TTL);
+        seen.note(&[stamped(NOW + 600)], NOW + 600, TTL);
+        // A DHT node that missed the latest record serves the one before, then the latest again
+        seen.note(&[stamped(NOW)], NOW + 720, TTL);
+        seen.note(&[stamped(NOW + 600)], NOW + 840, TTL);
+        for e in [stamped(NOW), stamped(NOW + 600)] {
+            assert!(seen.is_fresh(&e, NOW + 600 + ttl - 1, TTL));
+            assert!(!seen.is_fresh(&e, NOW + 600 + ttl, TTL));
+        }
+    }
+
+    #[test]
+    fn one_left_out_is_forgotten_a_ttl_later() {
+        let ttl = TTL.as_secs();
+        let behind = |at: u64| stamped(at - 2 * ttl);
+        let mut seen = Sightings::default();
+        seen.note(&[behind(NOW)], NOW, TTL);
+        seen.note(&[], NOW + ttl, TTL);
+        // Added back, it is seen as for the first time: by its stamp
+        seen.note(&[behind(NOW + ttl)], NOW + ttl, TTL);
+        assert!(!seen.is_fresh(&behind(NOW + ttl), NOW + ttl, TTL));
     }
 
     #[test]

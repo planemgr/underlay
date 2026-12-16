@@ -35,7 +35,7 @@ use tracing::{debug, info, warn};
 use underlay::admission;
 use underlay::endpoints::{has_public, is_public};
 use underlay::proto::{AdmissionRequest, AdmissionResponse, ApiRequest, ApiResponse, Query, QueryResponse};
-use underlay::record::{Discovery, EntryPoint, fits};
+use underlay::record::{Discovery, EntryPoint, Sightings, fits};
 use underlay::roster::{Claim, Member, Roster};
 use underlay::token::JoinToken;
 use underlay::util::{PrivateKey, PubKey, now_millis, now_secs};
@@ -614,6 +614,7 @@ impl Node {
     /// Reads the record every interval: asks entry points we don't know to admit us (merging
     /// partitions) and lists ourselves while there is room, or refreshes our entry
     async fn record_loop(self: Arc<Self>) {
+        let mut sightings = Sightings::default();
         loop {
             sleep(self.s.timings.record).await;
             if !self.is_member() {
@@ -621,8 +622,9 @@ impl Node {
             }
             match self.discovery.resolve().await {
                 Ok(entries) => {
+                    sightings.note(&entries, now_secs(), self.s.timings.entry_ttl);
                     self.merge_partitions(&entries).await;
-                    if let Err(e) = self.maybe_publish(&entries).await {
+                    if let Err(e) = self.maybe_publish(&entries, &sightings).await {
                         warn!("publishing the cluster record failed: {e:#}");
                     }
                 }
@@ -661,10 +663,10 @@ impl Node {
 
     /// Lists us in the record while it has room, and refreshes our entry before it goes stale
     /// (see [`with_us`]). A node that doesn't publish takes itself out instead.
-    async fn maybe_publish(&self, entries: &[EntryPoint]) -> Result<()> {
+    async fn maybe_publish(&self, entries: &[EntryPoint], sightings: &Sightings) -> Result<()> {
+        let (now, ttl) = (now_secs(), self.s.timings.entry_ttl);
         if !self.s.publish {
-            let ttl = self.s.timings.entry_ttl;
-            if let Some(rest) = without_us(entries, &self.s.name, self.public_key, now_secs(), ttl) {
+            if let Some(rest) = without_us(entries, &self.s.name, self.public_key, sightings, now, ttl) {
                 self.discovery.publish(&rest).await?;
                 info!("took this node out of the cluster record ({} entry points left)", rest.len());
             }
@@ -679,7 +681,7 @@ impl Node {
         if own.endpoints.is_empty() {
             return Ok(());
         }
-        let Some(record) = with_us(entries, own, &live, now_secs(), self.s.timings.entry_ttl) else {
+        let Some(record) = with_us(entries, own, &live, sightings, now, ttl) else {
             return Ok(());
         };
         self.discovery.publish(&record).await?;
@@ -753,20 +755,21 @@ impl admission::Handler for Node {
 
 /// The record with our entry `own` in it, for a node that publishes: `None` when it lists us as
 /// we are and our entry is fresh enough, or when it has no room for us. Room is what one record
-/// [`fits`]: long names leave room for fewer. Entry points that went stale (or are stamped far
-/// ahead, see [`EntryPoint::is_fresh`]) or rejoined under a new key (`live` are the members we
-/// know of) are dropped on the way. Once listed we keep our place: if our entry grows, entry
-/// points we don't know to be members make room first.
+/// [`fits`]: long names leave room for fewer. Entry points that went stale (as we saw them, see
+/// [`Sightings`]) or rejoined under a new key (`live` are the members we know of) are dropped on
+/// the way. Once listed we keep our place: if our entry grows, entry points we don't know to be
+/// members make room first.
 fn with_us(
     entries: &[EntryPoint],
     own: EntryPoint,
     live: &[(String, PubKey)],
+    sightings: &Sightings,
     now: u64,
     ttl: Duration,
 ) -> Option<Vec<EntryPoint>> {
     let mut others: Vec<EntryPoint> = entries
         .iter()
-        .filter(|e| e.wg_key != own.wg_key && e.name != own.name && e.is_fresh(now, ttl))
+        .filter(|e| e.wg_key != own.wg_key && e.name != own.name && sightings.is_fresh(e, now, ttl))
         .filter(|e| !live.iter().any(|(name, key)| *name == e.name && key.0 != e.wg_key))
         .cloned()
         .collect();
@@ -774,8 +777,9 @@ fn with_us(
         Some(e) => {
             *e != EntryPoint { updated: e.updated, ..own.clone() }
                 || now.saturating_sub(e.updated) >= ttl.as_secs() / 3
-                // Stamped far ahead: our clock went back, and other nodes would drop it
-                || !e.is_fresh(now, ttl)
+                // Stamped ahead of our clock, which went back: it would go unrefreshed until our
+                // clock caught up, and other nodes would take it as stale meanwhile
+                || e.updated > now
                 || others.len() + 1 != entries.len()
         }
         None => fits(&[others.as_slice(), std::slice::from_ref(&own)].concat()),
@@ -828,12 +832,20 @@ fn one_per_family(endpoints: &[SocketAddr]) -> Vec<SocketAddr> {
 /// The record without our entry, for a node that doesn't publish: `None` when we aren't listed,
 /// or when no fresh entry point would be left. Then our entry stays until it goes stale, since a
 /// record of none would make the next node with a public address start another cluster.
-fn without_us(entries: &[EntryPoint], name: &str, key: PubKey, now: u64, ttl: Duration) -> Option<Vec<EntryPoint>> {
+fn without_us(
+    entries: &[EntryPoint],
+    name: &str,
+    key: PubKey,
+    sightings: &Sightings,
+    now: u64,
+    ttl: Duration,
+) -> Option<Vec<EntryPoint>> {
     let ours = |e: &EntryPoint| e.wg_key == key.0 || e.name == name;
     if !entries.iter().any(ours) {
         return None;
     }
-    let rest: Vec<EntryPoint> = entries.iter().filter(|e| !ours(e) && e.is_fresh(now, ttl)).cloned().collect();
+    let rest: Vec<EntryPoint> =
+        entries.iter().filter(|e| !ours(e) && sightings.is_fresh(e, now, ttl)).cloned().collect();
     (!rest.is_empty()).then_some(rest)
 }
 
@@ -843,6 +855,12 @@ mod tests {
 
     const TTL: Duration = Duration::from_secs(3600);
     const NOW: u64 = 10_000;
+    const DAY: u64 = 24 * 60 * 60;
+
+    /// Nothing noted: entry points are judged as in the first record a node reads
+    fn unseen() -> Sightings {
+        Sightings::default()
+    }
 
     fn entry(name: &str, key: u8, updated: u64) -> EntryPoint {
         EntryPoint {
@@ -867,21 +885,21 @@ mod tests {
     #[test]
     fn a_publishing_node_lists_itself_while_there_is_room() {
         let entries: Vec<_> = (0..5).map(|i| dual_stack(&format!("cp-{i}"), i)).collect();
-        let record = with_us(&entries, dual_stack("cp-5", 5), &[], NOW, TTL).unwrap();
+        let record = with_us(&entries, dual_stack("cp-5", 5), &[], &unseen(), NOW, TTL).unwrap();
         assert_eq!(record.len(), 6);
         // Full
-        assert_eq!(with_us(&record, dual_stack("cp-6", 6), &[], NOW, TTL), None);
+        assert_eq!(with_us(&record, dual_stack("cp-6", 6), &[], &unseen(), NOW, TTL), None);
     }
 
     #[test]
     fn long_names_fill_the_record_sooner() {
         // Five dual-stack nodes with GKE-style names leave no room for a sixth
         let entries: Vec<_> = (0..5).map(|i| dual_stack(&gke(i), i)).collect();
-        assert_eq!(with_us(&entries, dual_stack(&gke(5), 5), &[], NOW, TTL), None);
+        assert_eq!(with_us(&entries, dual_stack(&gke(5), 5), &[], &unseen(), NOW, TTL), None);
         // Until one goes stale
         let mut entries = entries;
         entries[0].updated = NOW - TTL.as_secs();
-        let record = with_us(&entries, dual_stack(&gke(5), 5), &[], NOW, TTL).unwrap();
+        let record = with_us(&entries, dual_stack(&gke(5), 5), &[], &unseen(), NOW, TTL).unwrap();
         assert_eq!(record.iter().map(|e| e.wg_key[0]).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     }
 
@@ -897,37 +915,99 @@ mod tests {
 
         // node-4 is the one we don't know to be a member
         let live: Vec<_> = (0..4).map(|i| (name(i), PubKey([i; 32]))).collect();
-        let record = with_us(&entries, grown.clone(), &live, NOW, TTL).unwrap();
+        let record = with_us(&entries, grown.clone(), &live, &unseen(), NOW, TTL).unwrap();
         assert_eq!(record, [grown, entries[1].clone(), entries[2].clone(), entries[3].clone()]);
         // It waits for room instead of pushing another out in turn
-        assert_eq!(with_us(&record, dual_stack(&name(4), 4), &live, NOW, TTL), None);
+        assert_eq!(with_us(&record, dual_stack(&name(4), 4), &live, &unseen(), NOW, TTL), None);
     }
 
     #[test]
     fn a_listed_node_refreshes_its_entry_when_due_or_changed() {
         let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW)];
-        assert_eq!(with_us(&entries, entry("cp-1", 2, NOW + 1), &[], NOW + 1, TTL), None);
+        assert_eq!(with_us(&entries, entry("cp-1", 2, NOW + 1), &[], &unseen(), NOW + 1, TTL), None);
         // A third of the way to stale
         let later = NOW + TTL.as_secs() / 3;
-        assert!(with_us(&entries, entry("cp-1", 2, later), &[], later, TTL).is_some());
+        assert!(with_us(&entries, entry("cp-1", 2, later), &[], &unseen(), later, TTL).is_some());
         // Restarted with another admission port
         let moved = EntryPoint { admission_port: 51822, ..entry("cp-1", 2, NOW + 1) };
-        assert_eq!(with_us(&entries, moved.clone(), &[], NOW + 1, TTL).unwrap(), [entry("cp-0", 1, NOW), moved]);
+        assert_eq!(
+            with_us(&entries, moved.clone(), &[], &unseen(), NOW + 1, TTL).unwrap(),
+            [entry("cp-0", 1, NOW), moved]
+        );
     }
 
     #[test]
-    fn entries_stamped_far_ahead_count_as_stale() {
-        let ahead = NOW + 24 * 60 * 60;
-        // Another node's clock runs a day ahead: its entry would stay until then, gone or not
-        let entries = [entry("cp-0", 1, ahead), entry("cp-1", 2, NOW)];
-        let record = with_us(&entries, entry("cp-2", 3, NOW), &[], NOW, TTL).unwrap();
-        assert_eq!(record, [entry("cp-1", 2, NOW), entry("cp-2", 3, NOW)]);
-        let entries = [entry("cp-0", 1, ahead), entry("worker-0", 2, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
-        // Ours, from before our clock went back: refreshed, before other nodes drop it
-        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, ahead)];
-        let record = with_us(&entries, entry("cp-1", 2, NOW), &[], NOW, TTL).unwrap();
+    fn our_entry_stamped_ahead_of_our_clock_is_rewritten() {
+        // From before our clock went back: by it, the entry wouldn't be due for a while yet
+        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW + 60)];
+        let record = with_us(&entries, entry("cp-1", 2, NOW), &[], &unseen(), NOW, TTL).unwrap();
         assert_eq!(record, [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW)]);
+    }
+
+    #[test]
+    fn a_node_running_behind_keeps_the_others() {
+        // Ten minutes behind, every other entry point is stamped ahead of our clock
+        let now = NOW - 600;
+        let entries: Vec<_> = (0..5).map(|i| entry(&format!("cp-{i}"), i, NOW)).collect();
+        let mut seen = Sightings::default();
+        seen.note(&entries, now, TTL);
+        let record = with_us(&entries, entry("b", 9, now), &[], &seen, now, TTL).unwrap();
+        assert_eq!(record.len(), 6);
+        assert!(entries.iter().all(|e| record.contains(e)));
+        // Not publishing, it takes itself out and leaves them
+        let listed = [&entries[..], &[entry("worker-0", 9, now)][..]].concat();
+        seen.note(&listed, now, TTL);
+        assert_eq!(without_us(&listed, "worker-0", PubKey([9; 32]), &seen, now, TTL).unwrap(), entries);
+    }
+
+    #[test]
+    fn a_node_running_ahead_stays_listed() {
+        // cp-1's clock runs ten minutes ahead of ours; it refreshes its entry every third of TTL
+        let mut seen = Sightings::default();
+        for round in 0..6 {
+            let now = NOW + round * TTL.as_secs() / 3;
+            let entries = [entry("cp-0", 1, now), entry("cp-1", 2, now + 600)];
+            seen.note(&entries, now, TTL);
+            assert_eq!(with_us(&entries, entry("cp-0", 1, now), &[], &seen, now, TTL), None, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_node_running_far_ahead_drops_the_others_once() {
+        // Two hours ahead, cp-0's entry looks long stale the first time we see it
+        let ahead = 2 * TTL.as_secs();
+        let mut seen = Sightings::default();
+        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW + ahead)];
+        seen.note(&entries, NOW + ahead, TTL);
+        let record = with_us(&entries, entry("cp-1", 2, NOW + ahead), &[], &seen, NOW + ahead, TTL).unwrap();
+        assert_eq!(record, [entry("cp-1", 2, NOW + ahead)]);
+        // cp-0 adds itself back, and from then on stays while it refreshes
+        for round in 1..6 {
+            let t = round * TTL.as_secs() / 3;
+            let entries = [entry("cp-0", 1, NOW + t), entry("cp-1", 2, NOW + ahead + t)];
+            seen.note(&entries, NOW + ahead + t, TTL);
+            let own = entry("cp-1", 2, NOW + ahead + t);
+            assert_eq!(with_us(&entries, own, &[], &seen, NOW + ahead + t, TTL), None, "round {round}");
+        }
+    }
+
+    #[test]
+    fn an_entry_stamped_far_ahead_goes_stale_unrefreshed() {
+        // cp-0's clock ran a day ahead, and cp-0 is gone: by its stamp, it would stay until then
+        let gone = entry("cp-0", 1, NOW + DAY);
+        let mut seen = Sightings::default();
+        let entries = [gone.clone(), entry("cp-1", 2, NOW)];
+        seen.note(&entries, NOW, TTL);
+        assert_eq!(with_us(&entries, entry("cp-1", 2, NOW), &[], &seen, NOW, TTL), None);
+        let later = NOW + TTL.as_secs();
+        let entries = [gone.clone(), entry("cp-1", 2, later - 1)];
+        seen.note(&entries, later, TTL);
+        let record = with_us(&entries, entry("cp-1", 2, later), &[], &seen, later, TTL).unwrap();
+        assert_eq!(record, [entry("cp-1", 2, later)]);
+        // Nor does it count as the last fresh entry point
+        let entries = [gone, entry("worker-0", 2, later - 1)];
+        seen.note(&entries, later, TTL);
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), &seen, later, TTL), None);
     }
 
     #[test]
@@ -944,7 +1024,7 @@ mod tests {
     #[test]
     fn a_node_that_doesnt_publish_takes_itself_out() {
         let entries = [entry("cp-0", 1, NOW), entry("worker-0", 2, NOW), entry("cp-1", 3, NOW)];
-        let rest = without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap();
+        let rest = without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL).unwrap();
         assert_eq!(rest, [entry("cp-0", 1, NOW), entry("cp-1", 3, NOW)]);
     }
 
@@ -952,10 +1032,16 @@ mod tests {
     fn an_entry_under_our_name_or_key_is_ours() {
         // Listed before a reboot gave us a new key
         let entries = [entry("cp-0", 1, NOW), entry("worker-0", 9, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-0", 1, NOW)]);
+        assert_eq!(
+            without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL).unwrap(),
+            [entry("cp-0", 1, NOW)]
+        );
         // Listed under another name, with our key
         let entries = [entry("cp-0", 1, NOW), entry("old-name", 2, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-0", 1, NOW)]);
+        assert_eq!(
+            without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL).unwrap(),
+            [entry("cp-0", 1, NOW)]
+        );
     }
 
     #[test]
@@ -982,19 +1068,22 @@ mod tests {
     #[test]
     fn nothing_to_do_when_not_listed() {
         let entries = [entry("cp-0", 1, NOW), entry("cp-1", 3, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
-        assert_eq!(without_us(&[], "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL), None);
+        assert_eq!(without_us(&[], "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL), None);
     }
 
     #[test]
     fn the_last_fresh_entry_point_stays() {
         let entries = [entry("worker-0", 2, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL), None);
         // Stale ones don't count, and don't stay
         let entries = [entry("cp-0", 1, NOW - TTL.as_secs()), entry("worker-0", 2, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL), None);
         let entries = [entry("cp-0", 1, NOW - TTL.as_secs()), entry("worker-0", 2, NOW), entry("cp-1", 3, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-1", 3, NOW)]);
+        assert_eq!(
+            without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL).unwrap(),
+            [entry("cp-1", 3, NOW)]
+        );
     }
 
     #[tokio::test]
