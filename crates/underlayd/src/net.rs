@@ -139,7 +139,10 @@ pub fn set_addr(interface: &InterfaceName, addr: IpNet) -> io::Result<()> {
 }
 
 pub fn del_addr(interface: &InterfaceName, addr: IpNet) -> io::Result<()> {
-    match netlink::route(RouteNetlinkMessage::DelAddress(address_message(interface, addr)?), CHANGE) {
+    // Not `CHANGE`: in a delete, `NLM_F_EXCL`'s bit is `NLM_F_BULK`, which address deletion
+    // refuses (EOPNOTSUPP)
+    let message = RouteNetlinkMessage::DelAddress(address_message(interface, addr)?);
+    match netlink::route(message, NLM_F_REQUEST | NLM_F_ACK) {
         // Already gone
         Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => Ok(()),
         other => other.map(|_| ()),

@@ -83,11 +83,13 @@ impl Interface {
     /// Gives the interface `addr` as its only address and brings it up. The prefix routes the
     /// whole mesh to the interface; WireGuard picks the peer by address.
     pub fn set_address(&self, addr: IpNet, mtu: u32) -> Result<()> {
-        net::set_addr(&self.name, addr).with_context(|| format!("setting {addr} on {}", self.name))?;
-        // Left over from before a restart, or from an address conflict we moved away from
+        // Left over from before a restart, or from an address conflict we were moved away from.
+        // Removed first: in the same subnet, the new address would be a secondary of the old one,
+        // and IPv4 removes a primary address's secondaries with it.
         for old in net::interface_addrs(&self.name)?.into_iter().filter(|a| *a != addr) {
             net::del_addr(&self.name, old).with_context(|| format!("removing {old} from {}", self.name))?;
         }
+        net::set_addr(&self.name, addr).with_context(|| format!("setting {addr} on {}", self.name))?;
         net::set_up(&self.name, mtu).with_context(|| format!("bringing {} up", self.name))?;
         info!("interface {} up as {addr}", self.name);
         Ok(())

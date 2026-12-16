@@ -43,7 +43,9 @@ anyway; the design doesn't try to defend against token holders.
   Nodes converge without a leader or consensus.
 - **Mesh addresses are hashes of node names**, so a name gets the same address after a reboot,
   under a new key, and even after every node lost its state. If two names hash to one address,
-  the one that joined first keeps it and the other moves itself to its next hash.
+  the one that joined first keeps it. The other can't announce a move over the mesh (its peers
+  only accept it at the address they know), so it asks to be admitted again, and the member
+  that answers moves it to its next hash and pushes that to everyone.
 - **No state outside the kernel.** The WireGuard interface outlives the daemon, so a restarted
   daemon adopts its key and gets the roster back from one of its peers; the tunnels don't
   notice. A reboot takes the interface with it: the node rejoins under the same name with a new

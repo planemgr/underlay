@@ -3,9 +3,12 @@
 //! - **join**: get admitted by a node that already is a member, found in the roster we still
 //!   hold or in the cluster record. When nobody answers, a node with a public address starts
 //!   the cluster itself (seeds it), unless it doesn't publish.
-//! - **admit**: answer other nodes' admission requests and push the new member to everyone.
+//! - **admit**: answer other nodes' admission requests and push the new member to everyone. A
+//!   member asking again is moved if an older node holds its address.
 //! - **gossip**: exchange rosters with a random peer every interval, so whatever a push missed
-//!   still reaches everyone; heartbeats and endpoint changes travel this way too.
+//!   still reaches everyone; heartbeats and endpoint changes travel this way too. A member that
+//!   no peer answers, or that an older node holds the address of, asks to be admitted again:
+//!   its peers may only accept it at an address it doesn't know of yet.
 //! - **record**: keep the cluster record listing a few entry points, and ask entry points we
 //!   don't know to admit us, which merges partitions (two seeds, say). A node that doesn't
 //!   publish (Kubernetes workers, say) only reads the record, and takes itself out of it.
@@ -241,9 +244,7 @@ impl Node {
         }
         let name = self.s.name.clone();
         inner.roster.set_endpoints(&name, local, now);
-        if let Some(ip) = inner.roster.resolve_conflict(&name, mesh, now) {
-            warn!("an older node holds our mesh address; moving to {ip}");
-        }
+        // Kept when an older node holds it: a move only reaches our peers through an admission
         let me = self.me(&inner).expect("checked above");
 
         let address = IpNet::new(me.mesh_ip, mesh.prefix_len())?;
@@ -336,14 +337,27 @@ impl Node {
         }
     }
 
-    /// Joins when we aren't a member, gossips while we are
+    /// Joins when we aren't a member, gossips while we are, and asks to be admitted again when
+    /// gossip finds our peers may have dropped us
     async fn membership_loop(self: Arc<Self>) {
         loop {
             if !self.is_member() {
                 self.join().await;
             }
-            self.gossip().await;
+            if self.gossip().await {
+                self.readmit().await;
+            }
             sleep(self.s.timings.gossip).await;
+        }
+    }
+
+    /// Asks to be admitted again while we are a member. The member that admits us moves us if
+    /// an older node holds our address, and pushes the move to everyone. We can't announce a
+    /// move ourselves: our peers only accept our packets from the address they know us by.
+    async fn readmit(&self) {
+        let (request, targets, _) = self.admission().await;
+        if !self.ask(&targets, &request).await {
+            debug!("no member admitted us again; asking again next round");
         }
     }
 
@@ -366,6 +380,28 @@ impl Node {
 
     /// One join round. Returns whether we are a member now.
     async fn try_join(&self, round: u32) -> Result<bool> {
+        let (request, targets, record_empty) = self.admission().await;
+        if self.ask(&targets, &request).await {
+            return Ok(true);
+        }
+
+        // Seeding lists us as the only entry point: a node that doesn't publish waits for one that does
+        let can_seed = self.s.publish && has_public(&request.endpoints);
+        if can_seed && (record_empty || round > SEED_AFTER_ROUNDS) {
+            self.seed(request).await?;
+            return Ok(true);
+        }
+        if targets.is_empty() && !can_seed {
+            let why = if self.s.publish { "without a public address" } else { "not publishing" };
+            debug!("no member to join yet, and {why} this node can't start the cluster");
+        }
+        Ok(false)
+    }
+
+    /// What to ask for admission, and whom: members we know of (from before a daemon restart, an
+    /// eviction) and the record's entry points, in random order. Also whether the record is
+    /// known to be empty.
+    async fn admission(&self) -> (AdmissionRequest, Vec<EntryPoint>, bool) {
         let endpoints = self.local_endpoints();
         let (mut targets, hint) = {
             let inner = self.lock();
@@ -391,25 +427,19 @@ impl Node {
         targets.shuffle(&mut rand::rng());
 
         let request = AdmissionRequest { name: self.s.name.clone(), wg_key: self.public_key, endpoints, hint };
-        for target in &targets {
-            match self.request_admission(target, &request).await {
-                Ok(true) => return Ok(true),
+        (request, targets, record_empty)
+    }
+
+    /// Asks `targets` in turn until one admits us. Returns whether one did.
+    async fn ask(&self, targets: &[EntryPoint], request: &AdmissionRequest) -> bool {
+        for target in targets {
+            match self.request_admission(target, request).await {
+                Ok(true) => return true,
                 Ok(false) => {}
                 Err(e) => debug!("admission at {} failed: {e:#}", target.name),
             }
         }
-
-        // Seeding lists us as the only entry point: a node that doesn't publish waits for one that does
-        let can_seed = self.s.publish && has_public(&request.endpoints);
-        if can_seed && (record_empty || round > SEED_AFTER_ROUNDS) {
-            self.seed(request).await?;
-            return Ok(true);
-        }
-        if targets.is_empty() && !can_seed {
-            let why = if self.s.publish { "without a public address" } else { "not publishing" };
-            debug!("no member to join yet, and {why} this node can't start the cluster");
-        }
-        Ok(false)
+        false
     }
 
     /// Asks `target` to admit us. Returns whether it did; refusals are logged.
@@ -418,13 +448,22 @@ impl Node {
         for addr in target.admission_addrs() {
             match admission::request(addr, target.wg_key, &self.private_key.0, &self.s.token, request).await {
                 Ok(AdmissionResponse::Accepted { member, admitter }) => {
-                    info!("admitted by {} as {}", admitter.name, member.mesh_ip);
-                    {
+                    let before = {
                         let mut inner = self.lock();
-                        let from = addr.ip();
-                        self.merge_received(&mut inner.roster, &[member, admitter.clone()], from);
+                        let before = self.me(&inner).map(|m| m.mesh_ip);
+                        self.merge_received(&mut inner.roster, &[member.clone(), admitter.clone()], addr.ip());
+                        before
+                    };
+                    let (name, ip) = (&admitter.name, member.mesh_ip);
+                    match before {
+                        None => info!("admitted by {name} as {ip}"),
+                        Some(old) if old != ip => warn!("{name} moved us from {old} to {ip}: another node holds {old}"),
+                        Some(_) => debug!("{name} admitted us again as {ip}"),
                     }
-                    self.wake.notify_one();
+                    // Onto the address the admitter knows us by, which the sync has to come from
+                    if let Err(e) = self.reconcile() {
+                        warn!("reconcile failed: {e:#}");
+                    }
                     // The rest of the roster, right away
                     if let Err(e) = self.sync_with(admitter.mesh_ip).await {
                         debug!("first sync with {} failed: {e:#}", admitter.name);
@@ -461,8 +500,10 @@ impl Node {
     }
 
     /// Exchanges rosters with a random peer (ones with a live session first), heartbeat
-    /// included, and expires silent nodes
-    async fn gossip(&self) {
+    /// included, and expires silent nodes. Returns whether to ask to be admitted again: when an
+    /// older node holds our address, or no peer answered (they may have dropped us for that
+    /// reason before we heard of it, or expired us).
+    async fn gossip(&self) -> bool {
         let now = now_millis();
         let peers: Vec<(String, IpAddr)> = {
             let mut inner = self.lock();
@@ -488,9 +529,13 @@ impl Node {
             peers.into_iter().map(|(_, name, ip)| (name, ip)).collect()
         };
 
+        let mut answered = peers.is_empty();
         for (name, ip) in peers.into_iter().take(GOSSIP_TRIES) {
             match self.sync_with(ip).await {
-                Ok(()) => break,
+                Ok(()) => {
+                    answered = true;
+                    break;
+                }
                 Err(e) => debug!("gossip with {name} failed: {e:#}"),
             }
         }
@@ -502,7 +547,16 @@ impl Node {
                 Some(_) => warn!("we were removed from the cluster; rejoining"),
                 None => {}
             }
+            return false;
         }
+        if let Some(older) = inner.roster.displaced_by(&self.s.name) {
+            warn!("{} joined before us and holds our mesh address {}; asking to be moved", older.name, older.mesh_ip);
+            return true;
+        }
+        if !answered {
+            debug!("no peer answered; asking to be admitted again in case they dropped us");
+        }
+        !answered
     }
 
     /// One roster exchange with the node at `ip`
@@ -635,16 +689,27 @@ impl admission::Handler for Node {
             drop(inner);
             return refuse("this node isn't a member yet".into());
         };
-        let previous = inner.roster.get(&req.name).filter(|m| !m.removed).map(|m| m.wg_key);
+        let previous = inner.roster.get(&req.name).filter(|m| !m.removed).cloned();
         let endpoints = req.endpoints.into_iter().take(MAX_ENDPOINTS).collect();
         let claim = Claim { name: &req.name, wg_key: req.wg_key, endpoints, hint: req.hint };
         match inner.roster.admit(claim, self.s.token.mesh_cidr, now, self.s.timings.cooldown) {
             Ok(member) => {
                 drop(inner);
-                match previous {
-                    Some(key) if key == member.wg_key => debug!("{} is already a member", member.name),
-                    Some(_) => info!("{} rejoined with a new key at {} (from {from})", member.name, member.mesh_ip),
-                    None => info!("admitted {} as {} (from {from})", member.name, member.mesh_ip),
+                let (name, ip) = (&member.name, member.mesh_ip);
+                match &previous {
+                    Some(p) if *p == member => {
+                        // Nothing to tell anyone; it may have asked because its peers don't answer
+                        debug!("{name} is already a member");
+                        return AdmissionResponse::Accepted { member, admitter };
+                    }
+                    Some(p) if p.wg_key != member.wg_key => {
+                        info!("{name} rejoined with a new key at {ip} (from {from})")
+                    }
+                    Some(p) => {
+                        let old = p.mesh_ip;
+                        info!("moved {name} from {old} to {ip}: an older node holds {old} (from {from})")
+                    }
+                    None => info!("admitted {name} as {ip} (from {from})"),
                 }
                 self.wake.notify_one();
                 self.push(vec![member.clone()]);
