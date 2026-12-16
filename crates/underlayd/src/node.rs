@@ -376,7 +376,8 @@ impl Node {
     async fn join(&self) {
         let mut backoff = Duration::from_secs(2);
         let mut round = 1;
-        loop {
+        // Done once we are a member, whatever the last round returned (a roster exchange can bring us in too)
+        while !self.is_member() {
             match self.try_join(round).await {
                 Ok(true) => return,
                 Ok(false) => debug!("join round {round} failed, retrying in {backoff:?}"),
@@ -492,7 +493,8 @@ impl Node {
 
     /// Starts the cluster: admits ourselves and lists ourselves as the only entry point (any
     /// listed ones didn't answer). If another node seeded at the same time, the record loop
-    /// merges the two.
+    /// merges the two. Fails only when we can't admit ourselves: once we are a member, the
+    /// record loop publishes again if this publish fails.
     async fn seed(&self, request: AdmissionRequest) -> Result<()> {
         let entry_point = self.own_entry_point(&request.endpoints);
         {
@@ -506,7 +508,10 @@ impl Node {
             warn!("no member answered; starting the cluster as {}", me.mesh_ip);
         }
         self.wake.notify_one();
-        self.discovery.publish(&[entry_point]).await
+        if let Err(e) = self.discovery.publish(&[entry_point]).await {
+            warn!("publishing the cluster record failed, retrying later: {e:#}");
+        }
+        Ok(())
     }
 
     /// Exchanges rosters with a random peer (ones with a live session first), heartbeat
