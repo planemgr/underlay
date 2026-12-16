@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "terraform-provider-underlay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2412,7 +2412,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "underlay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2435,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "underlay-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "underlayd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ipnet",
