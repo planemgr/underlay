@@ -207,15 +207,24 @@ fn global_addrs() -> io::Result<Vec<(u32, IpNet)>> {
             _ => None,
         })
         .filter(|addr| addr.header.scope == address::AddressScope::Universe)
-        .filter_map(|addr| {
-            addr.attributes.iter().find_map(|a| match a {
-                address::AddressAttribute::Address(ip) => {
-                    IpNet::new(*ip, addr.header.prefix_len).ok().map(|net| (addr.header.index, net))
-                }
-                _ => None,
-            })
-        })
+        .filter_map(|addr| own_net(&addr).map(|net| (addr.header.index, net)))
         .collect())
+}
+
+/// The host's own end of `addr`. On a point-to-point link (PPPoE, GRE, a p2p tun) `IFA_ADDRESS`
+/// is the peer's address and `IFA_LOCAL` ours; elsewhere they are equal, or `IFA_LOCAL` is absent
+fn own_net(addr: &AddressMessage) -> Option<IpNet> {
+    let local = addr.attributes.iter().find_map(|a| match a {
+        address::AddressAttribute::Local(ip) => Some(*ip),
+        _ => None,
+    });
+    let address = || {
+        addr.attributes.iter().find_map(|a| match a {
+            address::AddressAttribute::Address(ip) => Some(*ip),
+            _ => None,
+        })
+    };
+    IpNet::new(local.or_else(address)?, addr.header.prefix_len).ok()
 }
 
 /// Global-scope addresses of the links that are up, except `exclude`
@@ -236,4 +245,47 @@ pub fn local_addrs(exclude: &InterfaceName) -> io::Result<Vec<IpAddr>> {
 pub fn interface_addrs(interface: &InterfaceName) -> io::Result<Vec<IpNet>> {
     let index = if_nametoindex(interface)?;
     Ok(global_addrs()?.into_iter().filter(|(i, _)| *i == index).map(|(_, net)| net).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(prefix_len: u8, attributes: Vec<address::AddressAttribute>) -> AddressMessage {
+        let mut message = AddressMessage::default();
+        message.header.prefix_len = prefix_len;
+        message.attributes = attributes;
+        message
+    }
+
+    #[test]
+    fn a_point_to_point_address_is_our_end_not_the_peer() {
+        // `ip addr` on ppp0: inet 203.0.113.5 peer 198.51.100.1/32
+        let ppp = message(
+            32,
+            vec![
+                address::AddressAttribute::Address("198.51.100.1".parse().unwrap()),
+                address::AddressAttribute::Local("203.0.113.5".parse().unwrap()),
+            ],
+        );
+        assert_eq!(own_net(&ppp), Some("203.0.113.5/32".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_broadcast_ipv4_address_is_read_from_either_attribute() {
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let eth = message(24, vec![address::AddressAttribute::Address(ip), address::AddressAttribute::Local(ip)]);
+        assert_eq!(own_net(&eth), Some("192.0.2.10/24".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_ipv6_address_without_a_peer_has_only_the_address_attribute() {
+        let eth = message(64, vec![address::AddressAttribute::Address("2001:db8::1".parse().unwrap())]);
+        assert_eq!(own_net(&eth), Some("2001:db8::1/64".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_message_without_an_address_yields_nothing() {
+        assert_eq!(own_net(&message(24, vec![])), None);
+    }
 }
