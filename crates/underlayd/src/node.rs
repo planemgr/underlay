@@ -98,7 +98,7 @@ struct Node {
 struct Inner {
     roster: Roster,
     iface: wg::Interface,
-    /// The address the interface carries
+    /// The address last given to the interface; None until the first reconcile sets it up
     address: Option<IpNet>,
 }
 
@@ -248,7 +248,12 @@ impl Node {
         let me = self.me(&inner).expect("checked above");
 
         let address = IpNet::new(me.mesh_ip, mesh.prefix_len())?;
-        if inner.address != Some(address) {
+        // Asked of the kernel every time: anything outside the daemon (`ip addr flush`, deleting
+        // the interface) can take the address away
+        if inner.address != Some(address) || !inner.iface.has_address(address) {
+            if inner.address == Some(address) {
+                warn!("interface {} lost its address {address}; setting it up again", self.s.interface);
+            }
             inner.iface.configure(&self.private_key, self.s.listen_port)?;
             inner.iface.set_address(address, self.s.mtu)?;
             inner.address = Some(address);
@@ -263,12 +268,8 @@ impl Node {
             .cloned()
             .collect();
         let refs: Vec<&Member> = peers.iter().collect();
-        if let Err(e) = inner.iface.reconcile(&refs, self_public) {
-            // Set up again on the next tick, in case the interface was deleted
-            inner.address = None;
-            return Err(e);
-        }
-        Ok(())
+        // A deleted interface is set up again on the next tick, as it has no address
+        inner.iface.reconcile(&refs, self_public)
     }
 
     /// Tells every other member about `changed`, in the background

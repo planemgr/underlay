@@ -2,11 +2,12 @@
 # End-to-end test of the topology in compose.yaml:
 #   1. every node reaches every other node's mesh address, NATed ones included
 #   2. a restarted daemon keeps the node's key and tunnels
-#   3. rebooted nodes (new keys) rejoin with their old mesh addresses
-#   4. with a node down, the mesh keeps working and a new node still joins (one that doesn't publish)
-#   5. after every node reboots at once, the cluster forms again with the same addresses
-#   6. Terraform reads the roster through the provider, twice, and leaves nothing behind
-#   7. the CLI reads the roster too, and finds the first reachable node
+#   3. a node whose interface address is taken away sets it up again
+#   4. rebooted nodes (new keys) rejoin with their old mesh addresses
+#   5. with a node down, the mesh keeps working and a new node still joins (one that doesn't publish)
+#   6. after every node reboots at once, the cluster forms again with the same addresses
+#   7. Terraform reads the roster through the provider, twice, and leaves nothing behind
+#   8. the CLI reads the roster too, and finds the first reachable node
 # KEEP=1 leaves the containers running afterwards.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -137,13 +138,21 @@ wait_full_mesh "${NODES[@]}"
 same_keys "$before_keys" pub1 nat1
 same_addresses "$before" "${NODES[@]}"
 
-echo "== 3. reboots"
+echo "== 3. an address taken away"
+compose exec -T pub2 ip addr flush dev underlay0
+wait_full_mesh "${NODES[@]}"
+same_addresses "$before" "${NODES[@]}"
+compose logs --no-log-prefix pub2 2>/dev/null | grep -q "lost its address" ||
+  fail "pub2 came back without noticing its address was gone"
+echo "  pub2 set its address up again"
+
+echo "== 4. reboots"
 compose restart nat0 pub0
 wait_full_mesh "${NODES[@]}"
 same_addresses "$before" "${NODES[@]}"
 new_keys "$before_keys" nat0 pub0
 
-echo "== 4. a node down, a node joining"
+echo "== 5. a node down, a node joining"
 compose stop pub0
 wait_full_mesh pub1 pub2 nat0 nat1
 compose --profile late up -d pub3
@@ -153,7 +162,7 @@ wait_full_mesh "${NODES[@]}" pub3
 before=$(addresses "${NODES[@]}" pub3)
 before_keys=$(keys "${NODES[@]}" pub3)
 
-echo "== 5. everyone reboots"
+echo "== 6. everyone reboots"
 compose restart "${NODES[@]}" pub3
 wait_full_mesh "${NODES[@]}" pub3
 same_addresses "$before" "${NODES[@]}" pub3
@@ -170,7 +179,7 @@ if grep -qE "published the cluster record|starting the cluster as" <<<"$pub3_log
 fi
 echo "  pub3 joined twice without publishing"
 
-echo "== 6. Terraform reads the roster without joining"
+echo "== 7. Terraform reads the roster without joining"
 # The checks are preconditions in terraform/main.tf, which plan evaluates. The second run finds
 # the same members: the first one's queries left nothing in the roster.
 nodes=$(printf '"%s",' "${NODES[@]}" pub3)
@@ -183,7 +192,7 @@ grep -q "underlay_roster.mesh: Opening" "$log" || { cat "$log" >&2; fail "terraf
 rm -f "$log"
 echo "  the provider read the roster twice: every node up, nobody else"
 
-echo "== 7. the CLI reads the roster without joining"
+echo "== 8. the CLI reads the roster without joining"
 want=$(printf '%s\n' "${NODES[@]}" pub3 | sort)
 got=$(compose run --rm -T cli roster | awk 'NR > 1 { print $1 }' | sort) || fail "the CLI couldn't read the roster"
 [ "$got" = "$want" ] || fail "the CLI's roster is $(echo $got), not $(echo $want)"

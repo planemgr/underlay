@@ -95,6 +95,11 @@ impl Interface {
         Ok(())
     }
 
+    /// Whether the interface exists and carries `addr`, as the kernel says now
+    pub fn has_address(&self, addr: IpNet) -> bool {
+        net::interface_addrs(&self.name).is_ok_and(|addrs| addrs.contains(&addr))
+    }
+
     /// The key and peer addresses an interface left by an earlier run holds, which survive a
     /// daemon restart but not a reboot: the only state the daemon keeps
     pub fn existing(&self) -> Option<(PrivateKey, Vec<IpAddr>)> {
