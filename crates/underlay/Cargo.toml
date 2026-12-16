@@ -1,0 +1,29 @@
+[package]
+name = "underlay"
+description = "The underlay protocol: join tokens, the cluster record, the roster, admission and the roster query"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+ipnet = { workspace = true, features = ["serde"] }
+pkarr.workspace = true
+postcard.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snow.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "io-util"] }
+tracing.workspace = true
+x25519-dalek.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber.workspace = true

@@ -5,6 +5,8 @@
 #   3. rebooted nodes (new keys) rejoin with their old mesh addresses
 #   4. with a node down, the mesh keeps working and a new node still joins
 #   5. after every node reboots at once, the cluster forms again with the same addresses
+#   6. Terraform reads the roster through the provider, twice, and leaves nothing behind
+#   7. the CLI reads the roster too, and finds the first reachable node
 # KEEP=1 leaves the containers running afterwards.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,7 +15,7 @@ compose() { docker compose -p underlay-test "$@"; }
 
 cleanup() {
   if [ "${KEEP:-}" != 1 ]; then
-    compose --profile late down -v --remove-orphans >/dev/null 2>&1 || true
+    compose --profile late --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -128,8 +130,8 @@ before=$(addresses "${NODES[@]}")
 before_keys=$(keys "${NODES[@]}")
 
 echo "== 2. daemon restarts"
-compose exec -T pub1 pkill -x underlay
-compose exec -T nat1 pkill -x underlay
+compose exec -T pub1 pkill -x underlayd
+compose exec -T nat1 pkill -x underlayd
 sleep 3
 wait_full_mesh "${NODES[@]}"
 same_keys "$before_keys" pub1 nat1
@@ -160,5 +162,28 @@ summary "${NODES[@]}" pub3
 echo "  how it re-formed:"
 compose logs --no-log-prefix --since 5m "${NODES[@]}" pub3 2>/dev/null |
   grep -oE "(starting the cluster as|merged with|admitted by|rejoined with a new key|refused|recovered the roster).*" | sort | uniq -c | sed 's/^/   /'
+
+echo "== 6. Terraform reads the roster without joining"
+# The checks are preconditions in terraform/main.tf, which plan evaluates. The second run finds
+# the same members: the first one's queries left nothing in the roster.
+nodes=$(printf '"%s",' "${NODES[@]}" pub3)
+log=$(mktemp)
+for run in 1 2; do
+  compose run --rm tf plan -input=false -lock=false -no-color -var "nodes=[${nodes%,}]" >"$log" 2>&1 ||
+    { cat "$log" >&2; fail "terraform plan $run failed"; }
+done
+grep -q "underlay_roster.mesh: Opening" "$log" || { cat "$log" >&2; fail "terraform didn't open the roster"; }
+rm -f "$log"
+echo "  the provider read the roster twice: every node up, nobody else"
+
+echo "== 7. the CLI reads the roster without joining"
+want=$(printf '%s\n' "${NODES[@]}" pub3 | sort)
+got=$(compose run --rm -T cli roster | awk 'NR > 1 { print $1 }' | sort) || fail "the CLI couldn't read the roster"
+[ "$got" = "$want" ] || fail "the CLI's roster is $(echo $got), not $(echo $want)"
+# Same as the provider's probe: absent isn't a member, nat0 has no public address, pub0 answers
+reachable=$(compose run --rm -T cli reachable --port 51821 absent nat0 pub0 pub1) ||
+  fail "the CLI found no reachable node"
+[ "$reachable" = 198.51.100.10 ] || fail "the CLI found $reachable reachable, not pub0 (198.51.100.10)"
+echo "  the CLI listed every node up and found pub0 reachable"
 
 echo "PASS"

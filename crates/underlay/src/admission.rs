@@ -11,6 +11,11 @@
 //!   record or the roster), so it can't be answered by an impostor;
 //! - **psk0**: the admission key derived from the join token, so nodes only answer token
 //!   holders, and only after checking it on the first message.
+//!
+//! The same handshake carries queries from token holders that don't join (the Terraform
+//! provider reading the roster). Such a client's static key is a throwaway: it registers
+//! nothing, so it has nothing to prove. K and psk0 hold as for admission. An answer can be
+//! larger than one Noise message, so it comes in chunks, ended by an empty one (see `write_chunked`).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -23,11 +28,16 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use crate::proto::{AdmissionRequest, AdmissionResponse, IO_TIMEOUT, read_frame, write_frame};
+use crate::proto::{
+    ACCEPT_BACKOFF, AdmissionMessage, AdmissionRequest, AdmissionResponse, IO_TIMEOUT, MAX_FRAME, Query, QueryResponse,
+    read_frame, write_frame,
+};
 use crate::token::JoinToken;
 
 const NOISE_PARAMS: &str = "Noise_XKpsk0_25519_ChaChaPoly_BLAKE2s";
 const NOISE_MAX: usize = 65535;
+/// The most plaintext one Noise message holds: the rest is the AEAD tag
+const CHUNK: usize = NOISE_MAX - 16;
 const MAX_CONCURRENT: usize = 64;
 /// Sources the rate limit keeps track of; idle ones are forgotten first
 const MAX_SOURCES: usize = 4096;
@@ -48,27 +58,9 @@ pub async fn request(
     req: &AdmissionRequest,
 ) -> Result<AdmissionResponse> {
     timeout(IO_TIMEOUT, async {
-        let mut stream = TcpStream::connect(addr).await.with_context(|| format!("connecting to {addr}"))?;
-        let psk = token.admission_psk();
-        let prologue = prologue(token);
-        let mut hs = snow::Builder::new(NOISE_PARAMS.parse()?)
-            .prologue(&prologue)?
-            .psk(0, &psk)?
-            .local_private_key(private_key)?
-            .remote_public_key(&node_key)?
-            .build_initiator()?;
-
+        let payload = serde_json::to_vec(&AdmissionMessage::Admission(req.clone()))?;
+        let (mut stream, mut transport) = initiate(addr, node_key, private_key, token, &payload).await?;
         let mut buf = vec![0u8; NOISE_MAX];
-        let n = hs.write_message(&[], &mut buf)?;
-        write_frame(&mut stream, &buf[..n]).await?;
-
-        let msg = read_frame(&mut stream, NOISE_MAX).await.context("the node closed the connection")?;
-        hs.read_message(&msg, &mut buf)
-            .map_err(|_| anyhow!("the node doesn't authenticate (wrong key or join token?)"))?;
-        let n = hs.write_message(&serde_json::to_vec(req)?, &mut buf)?;
-        write_frame(&mut stream, &buf[..n]).await?;
-
-        let mut transport = hs.into_transport_mode()?;
         let reply = read_frame(&mut stream, NOISE_MAX).await.context("the node closed the connection")?;
         let n = transport.read_message(&reply, &mut buf).map_err(|_| anyhow!("the answer doesn't authenticate"))?;
         serde_json::from_slice(&buf[..n]).context("malformed admission answer")
@@ -77,13 +69,90 @@ pub async fn request(
     .context("admission timed out")?
 }
 
-/// Answers admission requests on `listener` with `admit`, taking at most `per_minute`
-/// connections a minute from each source (in bursts of up to as many)
-pub async fn serve<F>(listener: TcpListener, private_key: [u8; 32], token: JoinToken, per_minute: u32, admit: F)
-where
-    F: Fn(AdmissionRequest, SocketAddr) -> AdmissionResponse + Send + Sync + 'static,
-{
-    let admit = Arc::new(admit);
+/// Asks the node listening at `addr` (with WireGuard key `node_key`) a question, without joining
+pub async fn query(addr: SocketAddr, node_key: [u8; 32], token: &JoinToken, query: Query) -> Result<QueryResponse> {
+    timeout(IO_TIMEOUT, async {
+        let throwaway = snow::Builder::new(NOISE_PARAMS.parse()?).generate_keypair()?;
+        let private_key: [u8; 32] = throwaway.private.as_slice().try_into().context("a 32-byte key")?;
+        let payload = serde_json::to_vec(&AdmissionMessage::Query(query))?;
+        let (mut stream, mut transport) = initiate(addr, node_key, &private_key, token, &payload).await?;
+        let answer = read_chunked(&mut stream, &mut transport).await?;
+        serde_json::from_slice(&answer).context("malformed answer")
+    })
+    .await
+    .context("the query timed out")?
+}
+
+/// Connects to `addr` and runs the handshake with `payload` in its third message
+async fn initiate(
+    addr: SocketAddr,
+    node_key: [u8; 32],
+    private_key: &[u8; 32],
+    token: &JoinToken,
+    payload: &[u8],
+) -> Result<(TcpStream, snow::TransportState)> {
+    let mut stream = TcpStream::connect(addr).await.with_context(|| format!("connecting to {addr}"))?;
+    let psk = token.admission_psk();
+    let prologue = prologue(token);
+    let mut hs = snow::Builder::new(NOISE_PARAMS.parse()?)
+        .prologue(&prologue)?
+        .psk(0, &psk)?
+        .local_private_key(private_key)?
+        .remote_public_key(&node_key)?
+        .build_initiator()?;
+
+    let mut buf = vec![0u8; NOISE_MAX];
+    let n = hs.write_message(&[], &mut buf)?;
+    write_frame(&mut stream, &buf[..n]).await?;
+
+    let msg = read_frame(&mut stream, NOISE_MAX).await.context("the node closed the connection")?;
+    hs.read_message(&msg, &mut buf).map_err(|_| anyhow!("the node doesn't authenticate (wrong key or join token?)"))?;
+    let n = hs.write_message(payload, &mut buf)?;
+    write_frame(&mut stream, &buf[..n]).await?;
+    Ok((stream, hs.into_transport_mode()?))
+}
+
+/// Writes `bytes` as Noise messages of up to `CHUNK` bytes, then an empty one. The nonces make
+/// the chunks arrive in order or not at all, and the empty one shows nothing was cut off.
+async fn write_chunked(stream: &mut TcpStream, transport: &mut snow::TransportState, bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.len() <= MAX_FRAME, "answer of {} bytes is too large", bytes.len());
+    let mut buf = vec![0u8; NOISE_MAX];
+    for chunk in bytes.chunks(CHUNK).chain([&[][..]]) {
+        let n = transport.write_message(chunk, &mut buf)?;
+        write_frame(stream, &buf[..n]).await?;
+    }
+    Ok(())
+}
+
+async fn read_chunked(stream: &mut TcpStream, transport: &mut snow::TransportState) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; NOISE_MAX];
+    let mut out = Vec::new();
+    loop {
+        let msg = read_frame(stream, NOISE_MAX).await.context("the node closed the connection")?;
+        let n = transport.read_message(&msg, &mut buf).map_err(|_| anyhow!("the answer doesn't authenticate"))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        ensure!(out.len() + n <= MAX_FRAME, "the answer is too large");
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// What a member answers on its admission port
+pub trait Handler: Send + Sync + 'static {
+    fn admit(&self, req: AdmissionRequest, from: SocketAddr) -> AdmissionResponse;
+    fn query(&self, query: Query, from: SocketAddr) -> QueryResponse;
+}
+
+/// Answers admission requests and queries on `listener` with `handler`, taking at most
+/// `per_minute` connections a minute from each source (in bursts of up to as many)
+pub async fn serve<H: Handler>(
+    listener: TcpListener,
+    private_key: [u8; 32],
+    token: JoinToken,
+    per_minute: u32,
+    handler: Arc<H>,
+) {
     let limit = Arc::new(Semaphore::new(MAX_CONCURRENT));
     let mut rate = RateLimit::new(per_minute);
     loop {
@@ -91,6 +160,7 @@ where
             Ok(conn) => conn,
             Err(e) => {
                 warn!("admission accept failed: {e}");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
         };
@@ -103,11 +173,11 @@ where
             debug!("dropping admission from {peer}: too many in flight");
             continue;
         };
-        let admit = admit.clone();
+        let handler = handler.clone();
         let token = token.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            match timeout(IO_TIMEOUT, handle(stream, peer, private_key, &token, &*admit)).await {
+            match timeout(IO_TIMEOUT, handle(stream, peer, private_key, &token, &*handler)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => debug!("admission from {peer} failed: {e:#}"),
                 Err(_) => debug!("admission from {peer} timed out"),
@@ -155,16 +225,13 @@ impl RateLimit {
     }
 }
 
-async fn handle<F>(
+async fn handle<H: Handler>(
     mut stream: TcpStream,
     peer: SocketAddr,
     private_key: [u8; 32],
     token: &JoinToken,
-    admit: &F,
-) -> Result<()>
-where
-    F: Fn(AdmissionRequest, SocketAddr) -> AdmissionResponse,
-{
+    handler: &H,
+) -> Result<()> {
     let psk = token.admission_psk();
     let prologue = prologue(token);
     let mut hs = snow::Builder::new(NOISE_PARAMS.parse()?)
@@ -183,23 +250,30 @@ where
     // Bound to our fresh ephemeral key, so it can't be a replay
     let msg = read_frame(&mut stream, NOISE_MAX).await?;
     let n = hs.read_message(&msg, &mut buf).map_err(|_| anyhow!("handshake doesn't authenticate"))?;
-    let req: AdmissionRequest = serde_json::from_slice(&buf[..n]).context("malformed admission request")?;
-    ensure!(
-        hs.get_remote_static() == Some(&req.wg_key.0[..]),
-        "{:?} asks to register a WireGuard key it didn't prove it holds",
-        req.name
-    );
-
-    let response = admit(req, peer);
-    let mut transport = hs.into_transport_mode()?;
-    let n = transport.write_message(&serde_json::to_vec(&response)?, &mut buf)?;
-    write_frame(&mut stream, &buf[..n]).await
+    let message = AdmissionMessage::from_slice(&buf[..n])?;
+    match message {
+        AdmissionMessage::Admission(req) => {
+            ensure!(
+                hs.get_remote_static() == Some(&req.wg_key.0[..]),
+                "{:?} asks to register a WireGuard key it didn't prove it holds",
+                req.name
+            );
+            let response = handler.admit(req, peer);
+            let mut transport = hs.into_transport_mode()?;
+            let n = transport.write_message(&serde_json::to_vec(&response)?, &mut buf)?;
+            write_frame(&mut stream, &buf[..n]).await
+        }
+        AdmissionMessage::Query(query) => {
+            let response = handler.query(query, peer);
+            let mut transport = hs.into_transport_mode()?;
+            write_chunked(&mut stream, &mut transport, &serde_json::to_vec(&response)?).await
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::AdmissionResponse;
     use crate::util::PubKey;
 
     fn token() -> JoinToken {
@@ -207,14 +281,43 @@ mod tests {
     }
 
     fn keypair() -> ([u8; 32], [u8; 32]) {
-        let private = crate::wg::PrivateKey::generate();
+        let private = crate::util::PrivateKey::generate();
         (private.0, private.public().0)
     }
 
+    /// Refuses everyone with their name as the reason; answers queries with `members` members
+    struct Echo {
+        members: usize,
+    }
+
+    impl Handler for Echo {
+        fn admit(&self, req: AdmissionRequest, _: SocketAddr) -> AdmissionResponse {
+            AdmissionResponse::Refused { reason: req.name }
+        }
+
+        fn query(&self, _: Query, _: SocketAddr) -> QueryResponse {
+            let mut roster = crate::roster::Roster::default();
+            for i in 0..self.members {
+                let claim = crate::roster::Claim {
+                    name: &format!("node-{i}"),
+                    wg_key: PubKey([i as u8; 32]),
+                    endpoints: vec!["203.0.113.1:51820".parse().unwrap(); 8],
+                    hint: None,
+                };
+                roster.admit(claim, "100.64.0.0/10".parse().unwrap(), 1_000, Duration::ZERO).unwrap();
+            }
+            QueryResponse::Roster { members: roster.to_vec() }
+        }
+    }
+
     async fn start(token: JoinToken, private: [u8; 32]) -> SocketAddr {
+        start_with(token, private, 0).await
+    }
+
+    async fn start_with(token: JoinToken, private: [u8; 32], members: usize) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, private, token, 60, |req, _| AdmissionResponse::Refused { reason: req.name }));
+        tokio::spawn(serve(listener, private, token, 60, Arc::new(Echo { members })));
         addr
     }
 
@@ -286,6 +389,25 @@ mod tests {
         let (_, someone_elses) = keypair();
         let addr = start(token.clone(), private).await;
         assert!(request(addr, public, &mine, &token, &req(someone_elses)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn query_round_trip() {
+        let token = token();
+        let (private, public) = keypair();
+        // Far more than one Noise message holds
+        let addr = start_with(token.clone(), private, 1000).await;
+        match query(addr, public, &token, Query::Roster).await.unwrap() {
+            QueryResponse::Roster { members } => {
+                assert_eq!(members.len(), 1000);
+                assert!(serde_json::to_vec(&members).unwrap().len() > 4 * CHUNK);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Only token holders get an answer, and only from the node they meant to ask
+        assert!(query(addr, public, &self::token(), Query::Roster).await.is_err());
+        let (_, impostor) = keypair();
+        assert!(query(addr, impostor, &token, Query::Roster).await.is_err());
     }
 
     /// Replays a recorded admission against a fresh connection: the request no longer

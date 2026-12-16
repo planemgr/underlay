@@ -6,7 +6,7 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=/etc/underlay/underlay.conf
-ExecStart=/usr/bin/underlay
+ExecStart=/usr/bin/underlayd
 Restart=always
 RestartSec=1
 # Netlink for the WireGuard interface, and CAP_NET_RAW for binding the API socket to it on
