@@ -251,16 +251,32 @@ mod tests {
 
     const YEAR_MICROS: u64 = 365 * 24 * 60 * 60 * 1_000_000;
 
+    /// A Discovery on `testnet`, its DHT socket on loopback at a port the OS picks. Left to
+    /// mainline, it binds 0.0.0.0:6881 if it can, and Windows lets it while a testnet node
+    /// holds 127.0.0.1:6881: replies to it then go to that node, and it hears none.
+    fn on_testnet(token: JoinToken, testnet: &mainline::Testnet) -> Discovery {
+        let client = Client::builder()
+            .bootstrap(&testnet.bootstrap)
+            .dht(|dht| {
+                dht.bind_address = Some(std::net::Ipv4Addr::LOCALHOST);
+                dht.port = Some(0);
+                dht
+            })
+            .build()
+            .unwrap();
+        Discovery { client, token, latest: AtomicU64::new(0) }
+    }
+
     /// A record stamped by a clock a year ahead doesn't lock other nodes out of the record
     #[tokio::test(flavor = "multi_thread")]
     async fn a_record_from_the_future_doesnt_freeze_the_record() {
         let testnet = mainline::Testnet::builder(5).bind_address(std::net::Ipv4Addr::LOCALHOST).build().unwrap();
         let token = token();
-        let ahead = Discovery::new(token.clone(), &testnet.bootstrap).unwrap();
+        let ahead = on_testnet(token.clone(), &testnet);
         let packet = encode(&[entry_point("ahead", 1)], &token, Timestamp::now() + YEAR_MICROS).unwrap();
         ahead.client.publish(&packet).await.unwrap();
 
-        let other = Discovery::new(token, &testnet.bootstrap).unwrap();
+        let other = on_testnet(token, &testnet);
         assert_eq!(other.resolve().await.unwrap(), [entry_point("ahead", 1)]);
         other.publish(&[entry_point("other", 2)]).await.unwrap();
         assert_eq!(other.resolve().await.unwrap(), [entry_point("other", 2)]);
