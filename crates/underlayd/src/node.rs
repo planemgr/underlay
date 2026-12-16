@@ -2,12 +2,13 @@
 //!
 //! - **join**: get admitted by a node that already is a member, found in the roster we still
 //!   hold or in the cluster record. When nobody answers, a node with a public address starts
-//!   the cluster itself (seeds it).
+//!   the cluster itself (seeds it), unless it doesn't publish.
 //! - **admit**: answer other nodes' admission requests and push the new member to everyone.
 //! - **gossip**: exchange rosters with a random peer every interval, so whatever a push missed
 //!   still reaches everyone; heartbeats and endpoint changes travel this way too.
 //! - **record**: keep the cluster record listing a few entry points, and ask entry points we
-//!   don't know to admit us, which merges partitions (two seeds, say).
+//!   don't know to admit us, which merges partitions (two seeds, say). A node that doesn't
+//!   publish (Kubernetes workers, say) only reads the record, and takes itself out of it.
 //! - **reconcile**: keep the WireGuard peers in line with the roster.
 //!
 //! The daemon keeps no state of its own. The WireGuard interface is left up at exit, and on
@@ -59,6 +60,8 @@ pub struct Settings {
     pub dht_bootstrap: Vec<String>,
     /// Addresses to report besides the interfaces' own (a public IP NATed 1:1 to the node)
     pub advertise: Vec<IpAddr>,
+    /// Whether the node may list itself in the cluster record, and so start a cluster
+    pub publish: bool,
     pub timings: Timings,
 }
 
@@ -109,6 +112,9 @@ pub async fn run(s: Settings) -> Result<()> {
     let public_key = private_key.public();
     let discovery = Discovery::new(s.token.clone(), &s.dht_bootstrap)?;
     info!("node {} with key {public_key}, mesh {}", s.name, s.token.mesh_cidr);
+    if !s.publish {
+        info!("not publishing: this node stays out of the cluster record and joins, and never starts a cluster");
+    }
 
     // The mesh API listener binds to the interface, so it has to exist first
     iface.configure(&private_key, s.listen_port)?;
@@ -393,13 +399,15 @@ impl Node {
             }
         }
 
-        let reachable = has_public(&request.endpoints);
-        if reachable && (record_empty || round > SEED_AFTER_ROUNDS) {
+        // Seeding lists us as the only entry point: a node that doesn't publish waits for one that does
+        let can_seed = self.s.publish && has_public(&request.endpoints);
+        if can_seed && (record_empty || round > SEED_AFTER_ROUNDS) {
             self.seed(request).await?;
             return Ok(true);
         }
-        if targets.is_empty() && !reachable {
-            debug!("no member to join yet, and without a public address this node can't start the cluster");
+        if targets.is_empty() && !can_seed {
+            let why = if self.s.publish { "without a public address" } else { "not publishing" };
+            debug!("no member to join yet, and {why} this node can't start the cluster");
         }
         Ok(false)
     }
@@ -563,8 +571,17 @@ impl Node {
     }
 
     /// Lists us in the record while it has room, and refreshes our entry before it goes stale.
-    /// Entry points that went stale or rejoined under a new key are dropped on the way.
+    /// Entry points that went stale or rejoined under a new key are dropped on the way. A node
+    /// that doesn't publish takes itself out instead.
     async fn maybe_publish(&self, entries: &[EntryPoint]) -> Result<()> {
+        if !self.s.publish {
+            let ttl = self.s.timings.entry_ttl;
+            if let Some(rest) = without_us(entries, &self.s.name, self.public_key, now_secs(), ttl) {
+                self.discovery.publish(&rest).await?;
+                info!("took this node out of the cluster record ({} entry points left)", rest.len());
+            }
+            return Ok(());
+        }
         let (own, live) = {
             let inner = self.lock();
             let Some(me) = self.me(&inner) else { return Ok(()) };
@@ -651,5 +668,70 @@ impl admission::Handler for Node {
         drop(inner);
         debug!("answered a roster query from {from}");
         QueryResponse::Roster { members }
+    }
+}
+
+/// The record without our entry, for a node that doesn't publish: `None` when we aren't listed,
+/// or when no fresh entry point would be left. Then our entry stays until it goes stale, since a
+/// record of none would make the next node with a public address start another cluster.
+fn without_us(entries: &[EntryPoint], name: &str, key: PubKey, now: u64, ttl: Duration) -> Option<Vec<EntryPoint>> {
+    let ours = |e: &EntryPoint| e.wg_key == key.0 || e.name == name;
+    if !entries.iter().any(ours) {
+        return None;
+    }
+    let rest: Vec<EntryPoint> = entries.iter().filter(|e| !ours(e) && e.is_fresh(now, ttl)).cloned().collect();
+    (!rest.is_empty()).then_some(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TTL: Duration = Duration::from_secs(3600);
+    const NOW: u64 = 10_000;
+
+    fn entry(name: &str, key: u8, updated: u64) -> EntryPoint {
+        EntryPoint {
+            name: name.into(),
+            wg_key: [key; 32],
+            endpoints: vec!["203.0.113.1:51820".parse().unwrap()],
+            admission_port: 51821,
+            updated,
+        }
+    }
+
+    #[test]
+    fn a_node_that_doesnt_publish_takes_itself_out() {
+        let entries = [entry("cp-0", 1, NOW), entry("worker-0", 2, NOW), entry("cp-1", 3, NOW)];
+        let rest = without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap();
+        assert_eq!(rest, [entry("cp-0", 1, NOW), entry("cp-1", 3, NOW)]);
+    }
+
+    #[test]
+    fn an_entry_under_our_name_or_key_is_ours() {
+        // Listed before a reboot gave us a new key
+        let entries = [entry("cp-0", 1, NOW), entry("worker-0", 9, NOW)];
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-0", 1, NOW)]);
+        // Listed under another name, with our key
+        let entries = [entry("cp-0", 1, NOW), entry("old-name", 2, NOW)];
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-0", 1, NOW)]);
+    }
+
+    #[test]
+    fn nothing_to_do_when_not_listed() {
+        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 3, NOW)];
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        assert_eq!(without_us(&[], "worker-0", PubKey([2; 32]), NOW, TTL), None);
+    }
+
+    #[test]
+    fn the_last_fresh_entry_point_stays() {
+        let entries = [entry("worker-0", 2, NOW)];
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        // Stale ones don't count, and don't stay
+        let entries = [entry("cp-0", 1, NOW - TTL.as_secs()), entry("worker-0", 2, NOW)];
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        let entries = [entry("cp-0", 1, NOW - TTL.as_secs()), entry("worker-0", 2, NOW), entry("cp-1", 3, NOW)];
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-1", 3, NOW)]);
     }
 }

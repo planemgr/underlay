@@ -52,7 +52,10 @@ anyway; the design doesn't try to defend against token holders.
 - **The record** lists up to 6 entry points. Nodes with a public address add themselves while
   there's room and refresh their entry; stale ones drop out. When no member answers a joining
   node with a public address, it starts the cluster itself (seeds it). If two nodes seed at
-  once, each finds the other in the record, asks it for admission and the rosters merge.
+  once, each finds the other in the record, asks it for admission and the rosters merge. A node
+  with `UNDERLAY_PUBLISH=false` (a Kubernetes worker, say, so only control plane nodes are
+  listed) joins through the record but never lists itself or seeds: it waits for a node that
+  publishes, and takes its own entry out of the record unless it is the last fresh one.
 - **Reading without joining.** A token holder that isn't a node (the Terraform provider) asks
   the record's entry points for their roster over the admission handshake, which authenticates
   both sides as for admission but registers nothing: readers don't show up in the roster or
@@ -110,6 +113,7 @@ The deb and apk packages aren't signed yet, so Alpine needs `apk add --allow-unt
 | `UNDERLAY_LISTEN_PORT`, `_ADMISSION_PORT`, `_API_PORT` | 51820, 51821, 51822   | the same on every node                                                         |
 | `UNDERLAY_ADMISSION_PER_MINUTE`                        | 30                    | admission connections per source address (IPv6: per /64), in bursts of as many |
 | `UNDERLAY_DHT_BOOTSTRAP`                               | public Mainline nodes | `host:port,...`, for a private DHT                                             |
+| `UNDERLAY_PUBLISH`                                     | `true`                | `false`: join, but never list this node in the record or start a cluster      |
 
 The token is generated once per cluster, for example in Terraform or OpenTofu:
 
