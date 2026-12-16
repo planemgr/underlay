@@ -26,6 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use ipnet::IpNet;
 use rand::seq::SliceRandom;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::time::sleep;
@@ -131,13 +132,7 @@ pub async fn run(s: Settings) -> Result<()> {
         s,
     });
 
-    // Dual-stack where IPv6 is available, IPv4 only otherwise
-    let listener = match TcpListener::bind(SocketAddr::new(IpAddr::from([0u8; 16]), node.s.admission_port)).await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind(SocketAddr::new(IpAddr::from([0u8; 4]), node.s.admission_port))
-            .await
-            .context("binding the admission port")?,
-    };
+    let listener = bind_admission(node.s.admission_port)?;
     tokio::spawn(admission::serve(
         listener,
         node.private_key.0,
@@ -182,6 +177,30 @@ pub async fn run(s: Settings) -> Result<()> {
     shutdown_signal().await;
     info!("stopping; the interface and its peers stay up");
     Ok(())
+}
+
+/// Listens on the admission port dual-stack where IPv6 is available, IPv4 only otherwise
+fn bind_admission(port: u16) -> Result<TcpListener> {
+    match listen(SocketAddr::new(IpAddr::from([0u8; 16]), port)) {
+        Ok(l) => Ok(l),
+        Err(e) => {
+            debug!("no dual-stack admission listener ({e:#}), listening on IPv4 only");
+            listen(SocketAddr::new(IpAddr::from([0u8; 4]), port)).context("binding the admission port")
+        }
+    }
+}
+
+fn listen(addr: SocketAddr) -> Result<TcpListener> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    // Explicitly: with net.ipv6.bindv6only=1 the default leaves IPv4 out
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into()).with_context(|| format!("binding {addr}"))?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(socket.into())?)
 }
 
 async fn shutdown_signal() {
@@ -976,5 +995,17 @@ mod tests {
         assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
         let entries = [entry("cp-0", 1, NOW - TTL.as_secs()), entry("worker-0", 2, NOW), entry("cp-1", 3, NOW)];
         assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-1", 3, NOW)]);
+    }
+
+    #[tokio::test]
+    async fn admission_port_takes_ipv4_whatever_bindv6only_says() {
+        let listener = bind_admission(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        if addr.is_ipv6() {
+            assert!(!socket2::SockRef::from(&listener).only_v6().unwrap());
+        }
+        let connect = tokio::net::TcpStream::connect(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), addr.port()));
+        let (accepted, _) = tokio::join!(listener.accept(), connect);
+        accepted.unwrap();
     }
 }
