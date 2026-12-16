@@ -15,7 +15,7 @@ use chacha20poly1305::aead::{Aead, Generate, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use pkarr::dns::Name;
 use pkarr::dns::rdata::{RData, TXT};
-use pkarr::{Client, ResolvePolicy, SignedPacket};
+use pkarr::{Client, Keypair, ResolvePolicy, SignedPacket};
 use serde::{Deserialize, Serialize};
 
 use crate::token::JoinToken;
@@ -23,7 +23,9 @@ use crate::token::JoinToken;
 const RECORD_NAME: &str = "_underlay";
 const RECORD_TTL: u32 = 300;
 const RECORD_VERSION: u8 = 2;
-/// Entry points per record: what fits in one pkarr packet with room to spare
+/// Entry points per record at most. Fewer fit when their names are long: the record is one
+/// pkarr packet, and with an IPv4 and an IPv6 endpoint each, 6 fit with names of up to 36
+/// characters and 4 with any name. See [`fits`].
 pub const MAX_ENTRY_POINTS: usize = 6;
 
 /// A node that admits others.
@@ -89,10 +91,21 @@ impl Discovery {
     }
 }
 
+/// Whether one record can hold these entry points: at most [`MAX_ENTRY_POINTS`], in one
+/// packet. The packet's size doesn't depend on the keys, so any will do to find out.
+pub fn fits(entry_points: &[EntryPoint]) -> bool {
+    entry_points.len() <= MAX_ENTRY_POINTS && seal(entry_points, [0; 32], &Keypair::from_secret_key(&[0; 32])).is_ok()
+}
+
 fn encode(entry_points: &[EntryPoint], token: &JoinToken) -> Result<SignedPacket> {
+    seal(entry_points, token.record_key(), &token.cluster_keypair())
+}
+
+/// The record, encrypted with `key` and signed with `keypair`
+fn seal(entry_points: &[EntryPoint], key: [u8; 32], keypair: &Keypair) -> Result<SignedPacket> {
     let body = RecordBody { version: RECORD_VERSION, entry_points: entry_points.to_vec() };
     let plain = postcard::to_stdvec(&body)?;
-    let cipher = XChaCha20Poly1305::new(&token.record_key().into());
+    let cipher = XChaCha20Poly1305::new(&key.into());
     let nonce = XNonce::generate();
     let mut sealed = nonce.to_vec();
     sealed.extend(cipher.encrypt(&nonce, plain.as_slice()).map_err(|_| anyhow::anyhow!("encrypting the record"))?);
@@ -101,7 +114,7 @@ fn encode(entry_points: &[EntryPoint], token: &JoinToken) -> Result<SignedPacket
     let txt = TXT::try_from(text.as_str())?;
     SignedPacket::builder()
         .txt(Name::new_unchecked(RECORD_NAME), txt, RECORD_TTL)
-        .sign(&token.cluster_keypair())
+        .sign(keypair)
         .context("signing the cluster record (too many entry points for one packet?)")
 }
 
@@ -158,11 +171,41 @@ mod tests {
         assert!(decode(&packet, &self::token()).is_err());
     }
 
+    /// `count` entry points with names `len` characters long
+    fn named(count: usize, len: usize) -> Vec<EntryPoint> {
+        (0..count as u8).map(|i| entry_point(&format!("{:x<1$}{i}", "n", len - 1), i)).collect()
+    }
+
     #[test]
     fn fits_max_entry_points() {
         let token = token();
         let entry_points: Vec<_> =
             (0..MAX_ENTRY_POINTS as u8).map(|i| entry_point(&format!("staging-worker-{i}"), i)).collect();
+        assert!(fits(&entry_points));
         encode(&entry_points, &token).unwrap();
+        // The ones MAX_ENTRY_POINTS promises
+        assert!(fits(&named(MAX_ENTRY_POINTS, 36)));
+        assert!(fits(&named(4, 63)));
+        // Never more, however short their names
+        assert!(!fits(&named(MAX_ENTRY_POINTS + 1, 2)));
+    }
+
+    #[test]
+    fn long_names_fit_fewer() {
+        // Cloud hostnames such as GKE's: six don't fit, five do
+        let gke = |i| entry_point(&format!("gke-prod-cluster-default-pool-1a2b3c4d-x7k{i}"), i);
+        assert!(!fits(&(0..6).map(gke).collect::<Vec<_>>()));
+        assert!(fits(&(0..5).map(gke).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn fits_agrees_with_encode() {
+        let token = token();
+        for count in 1..=MAX_ENTRY_POINTS {
+            for len in [8, 30, 36, 37, 45, 58, 59, 63] {
+                let entry_points = named(count, len);
+                assert_eq!(fits(&entry_points), encode(&entry_points, &token).is_ok(), "{count} x {len}");
+            }
+        }
     }
 }

@@ -51,13 +51,19 @@ anyway; the design doesn't try to defend against token holders.
   notice. A reboot takes the interface with it: the node rejoins under the same name with a new
   key and gets the same address. A name can change keys at most once per cooldown (a minute), so
   two live nodes accidentally sharing a name trade it slowly and log it, instead of thrashing.
-- **The record** lists up to 6 entry points. Nodes with a public address add themselves while
-  there's room and refresh their entry; stale ones drop out. When no member answers a joining
-  node with a public address, it starts the cluster itself (seeds it). If two nodes seed at
-  once, each finds the other in the record, asks it for admission and the rosters merge. A node
-  with `UNDERLAY_PUBLISH=false` (a Kubernetes worker, say, so only control plane nodes are
-  listed) joins through the record but never lists itself or seeds: it waits for a node that
-  publishes, and takes its own entry out of the record unless it is the last fresh one.
+- **The record** lists up to 6 entry points, fewer when their names are long: it is one DHT
+  packet of at most 1000 bytes, and each entry point is listed with one public endpoint per
+  address family, its first. Joining nodes and readers (the Terraform provider) reach an entry
+  point only there, so a node with several public addresses of a family, some of them
+  firewalled, should name a reachable one in `UNDERLAY_ADVERTISE`: advertised addresses come
+  first. Members still dial each other at all of them. Nodes with a public address add
+  themselves while there's room and refresh their entry; stale ones drop out. When no member
+  answers a joining node with a public address, it starts the cluster itself (seeds it). If two
+  nodes seed at once, each finds the other in the record, asks it for admission and the
+  rosters merge. A node with `UNDERLAY_PUBLISH=false` (a Kubernetes worker, say, so only
+  control plane nodes are listed) joins through the record but never lists itself or seeds: it
+  waits for a node that publishes, and takes its own entry out of the record unless it is the
+  last fresh one.
 - **Reading without joining.** A token holder that isn't a node (the Terraform provider) asks
   the record's entry points for their roster over the admission handshake, which authenticates
   both sides as for admission but registers nothing: readers don't show up in the roster or

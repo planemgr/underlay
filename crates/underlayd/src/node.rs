@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 use underlay::admission;
 use underlay::endpoints::{has_public, is_public};
 use underlay::proto::{AdmissionRequest, AdmissionResponse, ApiRequest, ApiResponse, Query, QueryResponse};
-use underlay::record::{Discovery, EntryPoint, MAX_ENTRY_POINTS};
+use underlay::record::{Discovery, EntryPoint, fits};
 use underlay::roster::{Claim, Member, Roster};
 use underlay::token::JoinToken;
 use underlay::util::{PrivateKey, PubKey, now_millis, now_secs};
@@ -227,6 +227,15 @@ impl Node {
             admission_port: self.s.admission_port,
             updated,
         }
+    }
+
+    /// Our own entry point, as we list it in the record: with the first public endpoint of each
+    /// address family. One is enough to be asked for admission, and more would take room in the
+    /// record that other entry points need.
+    fn own_entry_point(&self, endpoints: &[SocketAddr]) -> EntryPoint {
+        let mut entry = self.entry_point(&self.s.name, self.public_key, endpoints, now_secs());
+        entry.endpoints = one_per_family(&entry.endpoints);
+        entry
     }
 
     // Reconcile
@@ -485,7 +494,7 @@ impl Node {
     /// listed ones didn't answer). If another node seeded at the same time, the record loop
     /// merges the two.
     async fn seed(&self, request: AdmissionRequest) -> Result<()> {
-        let entry_point = self.entry_point(&self.s.name, self.public_key, &request.endpoints, now_secs());
+        let entry_point = self.own_entry_point(&request.endpoints);
         {
             let mut inner = self.lock();
             let claim =
@@ -625,9 +634,8 @@ impl Node {
         }
     }
 
-    /// Lists us in the record while it has room, and refreshes our entry before it goes stale.
-    /// Entry points that went stale or rejoined under a new key are dropped on the way. A node
-    /// that doesn't publish takes itself out instead.
+    /// Lists us in the record while it has room, and refreshes our entry before it goes stale
+    /// (see [`with_us`]). A node that doesn't publish takes itself out instead.
     async fn maybe_publish(&self, entries: &[EntryPoint]) -> Result<()> {
         if !self.s.publish {
             let ttl = self.s.timings.entry_ttl;
@@ -641,35 +649,16 @@ impl Node {
             let inner = self.lock();
             let Some(me) = self.me(&inner) else { return Ok(()) };
             let live: Vec<(String, PubKey)> = inner.roster.live().map(|m| (m.name.clone(), m.wg_key)).collect();
-            (self.entry_point(&me.name, me.wg_key, &me.endpoints, now_secs()), live)
+            (self.own_entry_point(&me.endpoints), live)
         };
         if own.endpoints.is_empty() {
             return Ok(());
         }
-
-        let now = now_secs();
-        let ttl = self.s.timings.entry_ttl;
-        let mut others: Vec<EntryPoint> = entries
-            .iter()
-            .filter(|e| e.wg_key != own.wg_key && e.name != own.name && e.is_fresh(now, ttl))
-            .filter(|e| !live.iter().any(|(name, key)| *name == e.name && key.0 != e.wg_key))
-            .cloned()
-            .collect();
-        let listed = entries.iter().find(|e| e.wg_key == own.wg_key && e.endpoints == own.endpoints);
-        let due = match listed {
-            Some(e) => now.saturating_sub(e.updated) >= ttl.as_secs() / 3 || others.len() + 1 != entries.len(),
-            None => others.len() < MAX_ENTRY_POINTS,
-        };
-        if !due {
+        let Some(record) = with_us(entries, own, &live, now_secs(), self.s.timings.entry_ttl) else {
             return Ok(());
-        }
-        // Prefer entry points we know to be members
-        others.sort_by_key(|e| !live.iter().any(|(_, key)| key.0 == e.wg_key));
-        others.truncate(MAX_ENTRY_POINTS - 1);
-        others.push(own);
-        others.sort_by(|a, b| a.name.cmp(&b.name));
-        self.discovery.publish(&others).await?;
-        debug!("published the cluster record ({} entry points)", others.len());
+        };
+        self.discovery.publish(&record).await?;
+        debug!("published the cluster record ({} entry points)", record.len());
         Ok(())
     }
 }
@@ -737,6 +726,59 @@ impl admission::Handler for Node {
     }
 }
 
+/// The record with our entry `own` in it, for a node that publishes: `None` when it lists us as
+/// we are and our entry is fresh enough, or when it has no room for us. Room is what one record
+/// [`fits`]: long names leave room for fewer. Entry points that went stale or rejoined under a
+/// new key (`live` are the members we know of) are dropped on the way. Once listed we keep our
+/// place: if our entry grows, entry points we don't know to be members make room first.
+fn with_us(
+    entries: &[EntryPoint],
+    own: EntryPoint,
+    live: &[(String, PubKey)],
+    now: u64,
+    ttl: Duration,
+) -> Option<Vec<EntryPoint>> {
+    let mut others: Vec<EntryPoint> = entries
+        .iter()
+        .filter(|e| e.wg_key != own.wg_key && e.name != own.name && e.is_fresh(now, ttl))
+        .filter(|e| !live.iter().any(|(name, key)| *name == e.name && key.0 != e.wg_key))
+        .cloned()
+        .collect();
+    let due = match entries.iter().find(|e| e.wg_key == own.wg_key) {
+        Some(e) => {
+            *e != EntryPoint { updated: e.updated, ..own.clone() }
+                || now.saturating_sub(e.updated) >= ttl.as_secs() / 3
+                || others.len() + 1 != entries.len()
+        }
+        None => fits(&[others.as_slice(), std::slice::from_ref(&own)].concat()),
+    };
+    if !due {
+        return None;
+    }
+    // Prefer entry points we know to be members
+    others.sort_by_key(|e| !live.iter().any(|(_, key)| key.0 == e.wg_key));
+    let mut record = vec![own];
+    for e in others {
+        record.push(e);
+        if !fits(&record) {
+            record.pop();
+        }
+    }
+    record.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(record)
+}
+
+/// The first of `endpoints` of each address family
+fn one_per_family(endpoints: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for e in endpoints {
+        if !out.iter().any(|o| o.is_ipv4() == e.is_ipv4()) {
+            out.push(*e);
+        }
+    }
+    out
+}
+
 /// The record without our entry, for a node that doesn't publish: `None` when we aren't listed,
 /// or when no fresh entry point would be left. Then our entry stays until it goes stale, since a
 /// record of none would make the next node with a public address start another cluster.
@@ -764,6 +806,78 @@ mod tests {
             admission_port: 51821,
             updated,
         }
+    }
+
+    fn dual_stack(name: &str, key: u8) -> EntryPoint {
+        let endpoints = vec!["203.0.113.1:51820".parse().unwrap(), "[2001:db8::1]:51820".parse().unwrap()];
+        EntryPoint { endpoints, ..entry(name, key, NOW) }
+    }
+
+    /// A GKE-style node name, 44 characters
+    fn gke(i: u8) -> String {
+        format!("gke-prod-cluster-default-pool-1a2b3c4d-x7k{i}")
+    }
+
+    #[test]
+    fn a_publishing_node_lists_itself_while_there_is_room() {
+        let entries: Vec<_> = (0..5).map(|i| dual_stack(&format!("cp-{i}"), i)).collect();
+        let record = with_us(&entries, dual_stack("cp-5", 5), &[], NOW, TTL).unwrap();
+        assert_eq!(record.len(), 6);
+        // Full
+        assert_eq!(with_us(&record, dual_stack("cp-6", 6), &[], NOW, TTL), None);
+    }
+
+    #[test]
+    fn long_names_fill_the_record_sooner() {
+        // Five dual-stack nodes with GKE-style names leave no room for a sixth
+        let entries: Vec<_> = (0..5).map(|i| dual_stack(&gke(i), i)).collect();
+        assert_eq!(with_us(&entries, dual_stack(&gke(5), 5), &[], NOW, TTL), None);
+        // Until one goes stale
+        let mut entries = entries;
+        entries[0].updated = NOW - TTL.as_secs();
+        let record = with_us(&entries, dual_stack(&gke(5), 5), &[], NOW, TTL).unwrap();
+        assert_eq!(record.iter().map(|e| e.wg_key[0]).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_listed_node_keeps_its_place_when_its_entry_grows() {
+        // As long as names get
+        let name = |i: u8| format!("node-{i}-{}", "x".repeat(56));
+        // Listed with an IPv4 endpoint only, and room for no more
+        let mut entries: Vec<_> = (1..5).map(|i| dual_stack(&name(i), i)).collect();
+        entries.insert(0, entry(&name(0), 0, NOW));
+        let grown = dual_stack(&name(0), 0);
+        assert!(fits(&entries) && !fits(&[&entries[1..], std::slice::from_ref(&grown)].concat()));
+
+        // node-4 is the one we don't know to be a member
+        let live: Vec<_> = (0..4).map(|i| (name(i), PubKey([i; 32]))).collect();
+        let record = with_us(&entries, grown.clone(), &live, NOW, TTL).unwrap();
+        assert_eq!(record, [grown, entries[1].clone(), entries[2].clone(), entries[3].clone()]);
+        // It waits for room instead of pushing another out in turn
+        assert_eq!(with_us(&record, dual_stack(&name(4), 4), &live, NOW, TTL), None);
+    }
+
+    #[test]
+    fn a_listed_node_refreshes_its_entry_when_due_or_changed() {
+        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW)];
+        assert_eq!(with_us(&entries, entry("cp-1", 2, NOW + 1), &[], NOW + 1, TTL), None);
+        // A third of the way to stale
+        let later = NOW + TTL.as_secs() / 3;
+        assert!(with_us(&entries, entry("cp-1", 2, later), &[], later, TTL).is_some());
+        // Restarted with another admission port
+        let moved = EntryPoint { admission_port: 51822, ..entry("cp-1", 2, NOW + 1) };
+        assert_eq!(with_us(&entries, moved.clone(), &[], NOW + 1, TTL).unwrap(), [entry("cp-0", 1, NOW), moved]);
+    }
+
+    #[test]
+    fn an_entry_point_lists_one_endpoint_per_family() {
+        let endpoints: Vec<SocketAddr> =
+            ["203.0.113.1:51820", "[2001:db8::1]:51820", "203.0.113.2:51820", "[2001:db8::2]:51820"]
+                .iter()
+                .map(|a| a.parse().unwrap())
+                .collect();
+        assert_eq!(one_per_family(&endpoints), endpoints[..2]);
+        assert_eq!(one_per_family(&endpoints[2..3]), endpoints[2..3]);
     }
 
     #[test]
