@@ -202,20 +202,11 @@ impl Node {
 
     /// This node's addresses with its WireGuard port, advertised ones first
     fn local_endpoints(&self) -> Vec<SocketAddr> {
-        let mut ips = self.s.advertise.clone();
-        match crate::net::local_addrs(&self.s.interface) {
-            Ok(addrs) => ips.extend(addrs),
-            Err(e) => warn!("listing local addresses failed: {e}"),
-        }
-        let mut out: Vec<SocketAddr> = Vec::new();
-        for ip in ips {
-            let addr = SocketAddr::new(ip, self.s.listen_port);
-            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !out.contains(&addr) {
-                out.push(addr);
-            }
-        }
-        out.truncate(MAX_ENDPOINTS);
-        out
+        let discovered = crate::net::local_addrs(&self.s.interface).unwrap_or_else(|e| {
+            warn!("listing local addresses failed: {e}");
+            Vec::new()
+        });
+        endpoints(&self.s.advertise, discovered, self.s.listen_port)
     }
 
     /// An entry point for the record: a node's public endpoints only
@@ -768,6 +759,24 @@ fn with_us(
     Some(record)
 }
 
+/// The advertised addresses, then the discovered ones with public ones first, each once on
+/// `port`, at most `MAX_ENDPOINTS`. The kernel lists every IPv4 address before any IPv6 one, so
+/// without the sort a host with many private IPv4 addresses (bridges, CNI) would cut its only
+/// public IPv6 one, and count as behind NAT.
+fn endpoints(advertise: &[IpAddr], mut discovered: Vec<IpAddr>, port: u16) -> Vec<SocketAddr> {
+    // Stable, so each kind keeps the kernel's order
+    discovered.sort_by_key(|ip| !is_public(*ip));
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for ip in advertise.iter().copied().chain(discovered) {
+        let addr = SocketAddr::new(ip, port);
+        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out.truncate(MAX_ENDPOINTS);
+    out
+}
+
 /// The first of `endpoints` of each address family
 fn one_per_family(endpoints: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
@@ -895,6 +904,27 @@ mod tests {
         // Listed under another name, with our key
         let entries = [entry("cp-0", 1, NOW), entry("old-name", 2, NOW)];
         assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-0", 1, NOW)]);
+    }
+
+    #[test]
+    fn many_private_addresses_dont_crowd_out_a_public_one() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Dump order: every IPv4 address before any IPv6 one
+        let mut discovered: Vec<IpAddr> = (1..=9).map(|i| ip(&format!("10.0.{i}.1"))).collect();
+        discovered.extend([ip("fd00::1"), ip("2001:4860::1")]);
+        let out = endpoints(&[], discovered.clone(), 51820);
+        assert_eq!(out.len(), MAX_ENDPOINTS);
+        assert_eq!(out[0], "[2001:4860::1]:51820".parse().unwrap());
+        assert!(has_public(&out));
+        // The private ones keep their order
+        assert_eq!(out[1], "10.0.1.1:51820".parse().unwrap());
+
+        // Advertised addresses stay first, even private ones
+        let out = endpoints(&[ip("172.16.0.5"), ip("10.0.1.1")], discovered, 51820);
+        assert_eq!(out[0], "172.16.0.5:51820".parse().unwrap());
+        assert_eq!(out[1], "10.0.1.1:51820".parse().unwrap());
+        assert_eq!(out[2], "[2001:4860::1]:51820".parse().unwrap());
+        assert_eq!(out.iter().filter(|a| **a == out[1]).count(), 1);
     }
 
     #[test]
