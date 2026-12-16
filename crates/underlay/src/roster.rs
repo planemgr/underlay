@@ -4,8 +4,9 @@
 //! commutative and idempotent, so everyone converges whatever order updates arrive in:
 //!
 //! - a member's identity (key, address, removal) is last-writer-wins by `generation`, the clock
-//!   of the node that changed it, ties broken by key;
-//! - its heartbeat only grows, its endpoints are last-writer-wins.
+//!   of the node that changed it, ties broken by key, then address;
+//! - its heartbeat only grows, its endpoints are last-writer-wins by their own stamp, ties broken
+//!   by the endpoints.
 //!
 //! Removal is a tombstone that wins over the entry it replaces, so a removed node doesn't come
 //! back from someone's stale copy.
@@ -81,8 +82,10 @@ impl Member {
         newest.saturating_sub(now_ms)
     }
 
-    fn identity_rank(&self) -> (u64, bool, PubKey) {
-        (self.generation, self.removed, self.wg_key)
+    /// Equal only for the same identity, so two copies stamped alike still settle on one. Of
+    /// two moves, the further one wins: the nearer address was taken where it was made.
+    fn identity_rank(&self) -> (u64, bool, PubKey, u32, IpAddr) {
+        (self.generation, self.removed, self.wg_key, self.probe, self.mesh_ip)
     }
 
     /// Which of two members holding one address keeps it
@@ -187,7 +190,9 @@ impl Roster {
             current.heartbeat = incoming.heartbeat;
             changed = true;
         }
-        if incoming.endpoints_at > current.endpoints_at {
+        // Two writers can stamp different endpoints alike (an admitter and the node, say): the
+        // endpoints themselves settle it, so every node keeps the same ones
+        if (incoming.endpoints_at, &incoming.endpoints) > (current.endpoints_at, &current.endpoints) {
             current.endpoints = incoming.endpoints.clone();
             current.endpoints_at = incoming.endpoints_at;
             changed = true;
@@ -308,11 +313,15 @@ impl Roster {
     }
 
     /// Sets a node's own addresses. Returns whether they changed.
+    ///
+    /// The new stamp is always past the old one, even when our clock is behind it (the admitter's
+    /// ran ahead, or ours stepped back): otherwise peers would keep the old endpoints, and we'd
+    /// never stamp them again because ours already match.
     pub fn set_endpoints(&mut self, name: &str, endpoints: Vec<SocketAddr>, now_ms: u64) -> bool {
         match self.members.get_mut(name) {
             Some(m) if m.endpoints != endpoints => {
                 m.endpoints = endpoints;
-                m.endpoints_at = m.endpoints_at.max(now_ms);
+                m.endpoints_at = now_ms.max(m.endpoints_at.saturating_add(1));
                 true
             }
             _ => false,
@@ -496,6 +505,41 @@ mod tests {
     }
 
     #[test]
+    fn moves_stamped_alike_converge() {
+        let small: IpNet = "10.9.0.0/24".parse().unwrap();
+        let (a, b) = &collision(small);
+        let c = (0..1000)
+            .map(|i| format!("c-{i}"))
+            .find(|c| address_for(small, c, 0) == address_for(small, b, 1))
+            .expect("a name at b's next address in a /24");
+
+        // b was admitted by a member whose clock ran ahead, onto a's address
+        let mut p = Roster::default();
+        p.admit(claim(a, 1), small, 1_000, COOLDOWN).unwrap();
+        let mut q = Roster::default();
+        q.admit(claim(b, 2), small, 10_000, COOLDOWN).unwrap();
+        p.merge(&q.to_vec());
+        q.merge(&p.to_vec());
+        // Only q has heard of c, which holds b's next address
+        q.admit(claim(&c, 3), small, 5_000, COOLDOWN).unwrap();
+
+        // Both move b (it asked again when the first answer was lost, say) with clocks behind
+        // its generation: the same stamp, different addresses
+        let at_p = p.admit(claim(b, 2), small, 5_000, COOLDOWN).unwrap();
+        let at_q = q.admit(claim(b, 2), small, 5_000, COOLDOWN).unwrap();
+        assert_eq!(at_p.generation, at_q.generation);
+        assert_ne!(at_p.mesh_ip, at_q.mesh_ip);
+
+        let mut pq = p.clone();
+        pq.merge(&q.to_vec());
+        let mut qp = q.clone();
+        qp.merge(&p.to_vec());
+        assert_eq!(pq, qp);
+        // The further move wins: the nearer address was taken where it was made
+        assert_eq!(pq.get(b).unwrap(), &at_q);
+    }
+
+    #[test]
     fn a_new_key_doesnt_keep_a_contested_address() {
         let small: IpNet = "10.9.0.0/24".parse().unwrap();
         let (a, b) = &collision(small);
@@ -535,6 +579,48 @@ mod tests {
         assert!(stale.get("w-0").unwrap().removed);
         ab.merge(&a.to_vec());
         assert!(ab.get("w-0").unwrap().removed);
+    }
+
+    #[test]
+    fn endpoints_changed_behind_their_stamp_still_spread() {
+        let old: SocketAddr = "203.0.113.5:51820".parse().unwrap();
+        let new: SocketAddr = "203.0.113.6:51820".parse().unwrap();
+        // Admitted by a member whose clock runs 5 s ahead of the node's
+        let mut node = Roster::default();
+        node.admit(Claim { endpoints: vec![old], ..claim("w-0", 1) }, mesh(), 10_000, COOLDOWN).unwrap();
+        let mut peer = node.clone();
+
+        // Within those 5 s the node's address changes, and again in the same millisecond
+        assert!(node.set_endpoints("w-0", vec![new], 5_000));
+        peer.merge(&node.to_vec());
+        assert_eq!(peer.get("w-0").unwrap().endpoints, [new]);
+        assert!(node.set_endpoints("w-0", vec![old], 5_000));
+        peer.merge(&node.to_vec());
+        assert_eq!(peer, node);
+    }
+
+    #[test]
+    fn endpoints_stamped_alike_converge() {
+        let theirs: SocketAddr = "203.0.113.9:51820".parse().unwrap();
+        let own: SocketAddr = "203.0.113.5:51820".parse().unwrap();
+        // The admitter and the node itself stamp different endpoints at the same moment
+        let mut admitter = Roster::default();
+        admitter.admit(claim("w-0", 1), mesh(), 1_000, COOLDOWN).unwrap();
+        let mut node = admitter.clone();
+        admitter.set_endpoints("w-0", vec![theirs], 5_000);
+        node.set_endpoints("w-0", vec![own], 5_000);
+
+        let mut a = admitter.clone();
+        a.merge(&node.to_vec());
+        let mut n = node.clone();
+        n.merge(&admitter.to_vec());
+        assert_eq!(a, n);
+
+        // The node's own lost the tie: it stamps them again, and they spread
+        assert_eq!(n.get("w-0").unwrap().endpoints, [theirs]);
+        assert!(n.set_endpoints("w-0", vec![own], 5_000));
+        a.merge(&n.to_vec());
+        assert_eq!(a.get("w-0").unwrap().endpoints, [own]);
     }
 
     #[test]
