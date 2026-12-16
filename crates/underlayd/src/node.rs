@@ -57,7 +57,8 @@ pub struct Settings {
     pub mtu: u32,
     pub token: JoinToken,
     pub admission_port: u16,
-    /// Admission connections each source address (IPv6: each /64) may open a minute
+    /// Admission connections each source address (IPv6: each /64, and each /48 eight times as
+    /// many) may open a minute
     pub admission_per_minute: u32,
     pub api_port: u16,
     pub dht_bootstrap: Vec<String>,

@@ -112,16 +112,16 @@ The deb and apk packages aren't signed yet, so Alpine needs `apk add --allow-unt
 `underlayd` is a daemon without a command line. Everything comes from environment variables
 (cloud-init writes them to the systemd unit's `EnvironmentFile`); it needs `CAP_NET_ADMIN`.
 
-| Variable                                               | Default               |                                                                                |
-| ------------------------------------------------------ | --------------------- | ------------------------------------------------------------------------------ |
-| `UNDERLAY_JOIN_TOKEN`                                  | required              | `ul2:<32 random bytes, base64>:<mesh CIDR>`                                    |
-| `UNDERLAY_NAME`                                        | host name             | unique in the cluster, a DNS label                                             |
-| `UNDERLAY_ADVERTISE`                                   |                       | extra addresses peers can dial (a 1:1 NAT's public IP)                         |
-| `UNDERLAY_INTERFACE`                                   | `underlay0`           |                                                                                |
-| `UNDERLAY_LISTEN_PORT`, `_ADMISSION_PORT`, `_API_PORT` | 51820, 51821, 51822   | the same on every node                                                         |
-| `UNDERLAY_ADMISSION_PER_MINUTE`                        | 30                    | admission connections per source address (IPv6: per /64), in bursts of as many |
-| `UNDERLAY_DHT_BOOTSTRAP`                               | public Mainline nodes | `host:port,...`, for a private DHT                                             |
-| `UNDERLAY_PUBLISH`                                     | `true`                | `false`: join, but never list this node in the record or start a cluster      |
+| Variable                                               | Default               |                                                                                                             |
+| ------------------------------------------------------ | --------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `UNDERLAY_JOIN_TOKEN`                                  | required              | `ul2:<32 random bytes, base64>:<mesh CIDR>`                                                                 |
+| `UNDERLAY_NAME`                                        | host name             | unique in the cluster, a DNS label                                                                          |
+| `UNDERLAY_ADVERTISE`                                   |                       | extra addresses peers can dial (a 1:1 NAT's public IP)                                                      |
+| `UNDERLAY_INTERFACE`                                   | `underlay0`           |                                                                                                             |
+| `UNDERLAY_LISTEN_PORT`, `_ADMISSION_PORT`, `_API_PORT` | 51820, 51821, 51822   | the same on every node                                                                                      |
+| `UNDERLAY_ADMISSION_PER_MINUTE`                        | 30                    | admission connections per source address (IPv6: per /64, and 8 times as many per /48), in bursts of as many |
+| `UNDERLAY_DHT_BOOTSTRAP`                               | public Mainline nodes | `host:port,...`, for a private DHT                                                                          |
+| `UNDERLAY_PUBLISH`                                     | `true`                | `false`: join, but never list this node in the record or start a cluster                                    |
 
 The token is generated once per cluster, for example in Terraform or OpenTofu:
 
