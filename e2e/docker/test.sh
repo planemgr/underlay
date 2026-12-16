@@ -169,13 +169,15 @@ for n in "${NODES[@]}"; do compose exec -T "$n" iptables -I "${leak_rule[@]}"; d
 compose exec -T pub2 ip addr flush dev underlay0
 wait_full_mesh "${NODES[@]}"
 same_addresses "$before" "${NODES[@]}"
-compose logs --no-log-prefix pub2 2>/dev/null | grep -q "lost its address" ||
+pub2_log=$(compose logs --no-log-prefix pub2 2>/dev/null)
+grep -q "lost its address" <<<"$pub2_log" ||
   fail "pub2 came back without noticing its address was gone"
 echo "  pub2 set its address up again"
 # Set down, the interface keeps its IPv4 address, but the route that brings the mesh to it goes
 compose exec -T pub0 ip link set underlay0 down
 wait_full_mesh "${NODES[@]}"
-compose logs --no-log-prefix pub0 2>/dev/null | grep -q "underlay0 is down" ||
+pub0_log=$(compose logs --no-log-prefix pub0 2>/dev/null)
+grep -q "underlay0 is down" <<<"$pub0_log" ||
   fail "pub0 came back without noticing its interface was down"
 echo "  pub0 set its interface up again"
 # Created again, the interface has a new index: pings get through, but a mesh API still bound to
