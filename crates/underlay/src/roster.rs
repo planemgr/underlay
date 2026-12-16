@@ -4,15 +4,18 @@
 //! commutative and idempotent, so everyone converges whatever order updates arrive in:
 //!
 //! - a member's identity (key, address, removal) is last-writer-wins by `generation`, the clock
-//!   of the node that changed it, ties broken by key;
-//! - its heartbeat only grows, its endpoints are last-writer-wins.
+//!   of the node that changed it, ties broken by key, then address;
+//! - its heartbeat only grows, its endpoints are last-writer-wins by their own stamp, ties broken
+//!   by the endpoints.
 //!
 //! Removal is a tombstone that wins over the entry it replaces, so a removed node doesn't come
 //! back from someone's stale copy.
 //!
 //! A node's mesh address is a hash of its name, so a name keeps its address across restarts,
 //! new keys and even everyone losing their state. When two names hash to one address, the name
-//! that joined first keeps it and the other moves itself to its next hash.
+//! that joined first keeps it. The other one is moved to its next hash by the member it next asks
+//! for admission. It can't move itself: its peers only accept its packets from the address they
+//! know it by, so it couldn't tell them where it went.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -79,8 +82,10 @@ impl Member {
         newest.saturating_sub(now_ms)
     }
 
-    fn identity_rank(&self) -> (u64, bool, PubKey) {
-        (self.generation, self.removed, self.wg_key)
+    /// Equal only for the same identity, so two copies stamped alike still settle on one. Of
+    /// two moves, the further one wins: the nearer address was taken where it was made.
+    fn identity_rank(&self) -> (u64, bool, PubKey, u32, IpAddr) {
+        (self.generation, self.removed, self.wg_key, self.probe, self.mesh_ip)
     }
 
     /// Which of two members holding one address keeps it
@@ -147,6 +152,12 @@ impl Roster {
         self.live().filter(|m| m.mesh_ip == ip).reduce(|a, b| if b.owns_before(a) { b } else { a })
     }
 
+    /// The older member that holds the live member `name`'s address, if any: `name` has to move
+    pub fn displaced_by(&self, name: &str) -> Option<&Member> {
+        let m = self.members.get(name).filter(|m| !m.removed)?;
+        self.owner(m.mesh_ip).filter(|o| o.name != name)
+    }
+
     /// Merges one member's state. Returns whether anything changed.
     pub fn merge_member(&mut self, incoming: &Member) -> bool {
         let Some(current) = self.members.get_mut(&incoming.name) else {
@@ -179,7 +190,9 @@ impl Roster {
             current.heartbeat = incoming.heartbeat;
             changed = true;
         }
-        if incoming.endpoints_at > current.endpoints_at {
+        // Two writers can stamp different endpoints alike (an admitter and the node, say): the
+        // endpoints themselves settle it, so every node keeps the same ones
+        if (incoming.endpoints_at, &incoming.endpoints) > (current.endpoints_at, &current.endpoints) {
             current.endpoints = incoming.endpoints.clone();
             current.endpoints_at = incoming.endpoints_at;
             changed = true;
@@ -216,13 +229,24 @@ impl Roster {
     /// A name always gets its own address back: a restarted node rejoins with a new key and
     /// keeps its address. A name may change keys at most once per `cooldown`, so two live nodes
     /// sharing a name trade it slowly instead of thrashing.
+    ///
+    /// A member whose address turned out to be an older name's (two members admitted them at
+    /// once) is moved to its next free one here, when it asks again.
     pub fn admit(&mut self, claim: Claim<'_>, mesh: IpNet, now_ms: u64, cooldown: Duration) -> Result<Member, Refusal> {
         if !valid_name(claim.name) {
             return Err(Refusal::InvalidName);
         }
         let existing = self.members.get(claim.name).cloned();
-        if let Some(m) = existing.as_ref().filter(|m| !m.removed) {
+        let live = existing.as_ref().filter(|m| !m.removed);
+        if let Some(m) = live {
             if m.wg_key == claim.wg_key {
+                let (mesh_ip, probe) = self.settle(m, mesh).ok_or(Refusal::MeshFull)?;
+                let m = self.members.get_mut(claim.name).expect("a live member");
+                if m.mesh_ip != mesh_ip {
+                    m.mesh_ip = mesh_ip;
+                    m.probe = probe;
+                    m.generation = next_generation(m.generation, now_ms);
+                }
                 return Ok(m.clone());
             }
             // A generation from far in the future (our clock went back, say) would otherwise hold
@@ -244,11 +268,12 @@ impl Roster {
             Some(m) => (m.probe, m.first_seen),
             None => claim.hint.unwrap_or((0, now_ms)),
         };
-        let (mesh_ip, probe) = match existing.as_ref().filter(|m| !m.removed) {
-            // Taking over a live name: its address, contested or not, stays with it
-            Some(m) => (m.mesh_ip, m.probe),
-            None => self.free_address(mesh, claim.name, probe).ok_or(Refusal::MeshFull)?,
-        };
+        let (mesh_ip, probe) = match live {
+            // Taking over a live name: its address stays with it, unless an older name holds that
+            Some(m) => self.settle(m, mesh),
+            None => self.free_address(mesh, claim.name, probe),
+        }
+        .ok_or(Refusal::MeshFull)?;
         let generation = existing.as_ref().map_or(now_ms, |m| next_generation(m.generation, now_ms));
         let member = Member {
             name: claim.name.to_string(),
@@ -272,19 +297,13 @@ impl Roster {
         (probe..probe.saturating_add(64)).map(|p| (address_for(mesh, name, p), p)).find(|(ip, _)| !taken.contains(ip))
     }
 
-    /// Moves `name` to its next free address if an older name holds its current one. Returns
-    /// the new address.
-    pub fn resolve_conflict(&mut self, name: &str, mesh: IpNet, now_ms: u64) -> Option<IpAddr> {
-        let me = self.members.get(name).filter(|m| !m.removed)?.clone();
-        if self.owner(me.mesh_ip).is_none_or(|o| o.name == name) {
-            return None;
+    /// Where the live member `m` belongs: at its address, or at its next free one when an older
+    /// name holds that
+    fn settle(&self, m: &Member, mesh: IpNet) -> Option<(IpAddr, u32)> {
+        match self.displaced_by(&m.name) {
+            Some(_) => self.free_address(mesh, &m.name, m.probe.saturating_add(1)),
+            None => Some((m.mesh_ip, m.probe)),
         }
-        let (ip, probe) = self.free_address(mesh, name, me.probe + 1)?;
-        let m = self.members.get_mut(name).expect("checked above");
-        m.mesh_ip = ip;
-        m.probe = probe;
-        m.generation = next_generation(m.generation, now_ms);
-        Some(ip)
     }
 
     pub fn heartbeat(&mut self, name: &str, now_ms: u64) {
@@ -294,11 +313,15 @@ impl Roster {
     }
 
     /// Sets a node's own addresses. Returns whether they changed.
+    ///
+    /// The new stamp is always past the old one, even when our clock is behind it (the admitter's
+    /// ran ahead, or ours stepped back): otherwise peers would keep the old endpoints, and we'd
+    /// never stamp them again because ours already match.
     pub fn set_endpoints(&mut self, name: &str, endpoints: Vec<SocketAddr>, now_ms: u64) -> bool {
         match self.members.get_mut(name) {
             Some(m) if m.endpoints != endpoints => {
                 m.endpoints = endpoints;
-                m.endpoints_at = m.endpoints_at.max(now_ms);
+                m.endpoints_at = now_ms.max(m.endpoints_at.saturating_add(1));
                 true
             }
             _ => false,
@@ -383,6 +406,19 @@ mod tests {
         Claim { name, wg_key: PubKey([key; 32]), endpoints: vec![], hint: None }
     }
 
+    /// Two names whose first address in `mesh` (a /24) is the same
+    fn collision(mesh: IpNet) -> (String, String) {
+        let names: Vec<String> = (0..64).map(|i| format!("n-{i}")).collect();
+        names
+            .iter()
+            .enumerate()
+            .find_map(|(i, a)| {
+                let b = names[i + 1..].iter().find(|b| address_for(mesh, a, 0) == address_for(mesh, b, 0))?;
+                Some((a.clone(), b.clone()))
+            })
+            .expect("a collision among 64 names in a /24")
+    }
+
     #[test]
     fn member_addresses_put_public_ones_first() {
         let endpoints = ["10.0.0.5:51820", "203.0.113.7:51820", "[2001:db8::7]:51820", "10.0.0.5:51820"];
@@ -438,14 +474,7 @@ mod tests {
     fn collisions_go_to_the_younger_name() {
         // In a /24, some pair of names collides quickly
         let small: IpNet = "10.9.0.0/24".parse().unwrap();
-        let names: Vec<String> = (0..64).map(|i| format!("n-{i}")).collect();
-        let (a, b) = names
-            .iter()
-            .enumerate()
-            .find_map(|(i, a)| {
-                names[i + 1..].iter().find(|b| address_for(small, a, 0) == address_for(small, b, 0)).map(|b| (a, b))
-            })
-            .expect("a collision among 64 names in a /24");
+        let (a, b) = &collision(small);
 
         // Admitted one after the other: the second one probes past the first
         let mut r = Roster::default();
@@ -454,18 +483,77 @@ mod tests {
         assert_ne!(ma.mesh_ip, mb.mesh_ip);
         assert_eq!(mb.probe, 1);
 
-        // Admitted in two partitions at once: after merging, the younger one moves itself
+        // Admitted by two members at once: after merging, the younger one is moved when it asks
+        // to be admitted again
         let mut p = Roster::default();
         let mut q = Roster::default();
         p.admit(claim(a, 1), small, 1_000, COOLDOWN).unwrap();
         q.admit(claim(b, 2), small, 2_000, COOLDOWN).unwrap();
         p.merge(&q.to_vec());
         assert_eq!(p.owner(ma.mesh_ip).unwrap().name, *a);
-        assert_eq!(p.resolve_conflict(a, small, 3_000), None);
-        let moved = p.resolve_conflict(b, small, 3_000).unwrap();
-        assert_ne!(moved, ma.mesh_ip);
+        assert_eq!(p.displaced_by(b).unwrap().name, *a);
+        assert_eq!(p.displaced_by(a), None);
+        assert_eq!(p.admit(claim(a, 1), small, 3_000, COOLDOWN).unwrap().mesh_ip, ma.mesh_ip);
+        let moved = p.admit(claim(b, 2), small, 3_000, COOLDOWN).unwrap();
+        assert_eq!((moved.mesh_ip, moved.probe, moved.generation), (mb.mesh_ip, 1, 3_000));
+        assert_eq!(p.displaced_by(b), None);
+        // Asking again changes nothing
+        assert_eq!(p.admit(claim(b, 2), small, 4_000, COOLDOWN).unwrap(), moved);
+        // The move wins over the contested entry wherever it is pushed
         q.merge(&p.to_vec());
-        assert_eq!(q.get(b).unwrap().mesh_ip, moved);
+        assert_eq!(q.get(b).unwrap(), &moved);
+    }
+
+    #[test]
+    fn moves_stamped_alike_converge() {
+        let small: IpNet = "10.9.0.0/24".parse().unwrap();
+        let (a, b) = &collision(small);
+        let c = (0..1000)
+            .map(|i| format!("c-{i}"))
+            .find(|c| address_for(small, c, 0) == address_for(small, b, 1))
+            .expect("a name at b's next address in a /24");
+
+        // b was admitted by a member whose clock ran ahead, onto a's address
+        let mut p = Roster::default();
+        p.admit(claim(a, 1), small, 1_000, COOLDOWN).unwrap();
+        let mut q = Roster::default();
+        q.admit(claim(b, 2), small, 10_000, COOLDOWN).unwrap();
+        p.merge(&q.to_vec());
+        q.merge(&p.to_vec());
+        // Only q has heard of c, which holds b's next address
+        q.admit(claim(&c, 3), small, 5_000, COOLDOWN).unwrap();
+
+        // Both move b (it asked again when the first answer was lost, say) with clocks behind
+        // its generation: the same stamp, different addresses
+        let at_p = p.admit(claim(b, 2), small, 5_000, COOLDOWN).unwrap();
+        let at_q = q.admit(claim(b, 2), small, 5_000, COOLDOWN).unwrap();
+        assert_eq!(at_p.generation, at_q.generation);
+        assert_ne!(at_p.mesh_ip, at_q.mesh_ip);
+
+        let mut pq = p.clone();
+        pq.merge(&q.to_vec());
+        let mut qp = q.clone();
+        qp.merge(&p.to_vec());
+        assert_eq!(pq, qp);
+        // The further move wins: the nearer address was taken where it was made
+        assert_eq!(pq.get(b).unwrap(), &at_q);
+    }
+
+    #[test]
+    fn a_new_key_doesnt_keep_a_contested_address() {
+        let small: IpNet = "10.9.0.0/24".parse().unwrap();
+        let (a, b) = &collision(small);
+        let mut p = Roster::default();
+        let mut q = Roster::default();
+        let ma = p.admit(claim(a, 1), small, 1_000, COOLDOWN).unwrap();
+        q.admit(claim(b, 2), small, 2_000, COOLDOWN).unwrap();
+        p.merge(&q.to_vec());
+
+        // b rebooted before it was moved: its new key takes the name, but not a's address
+        let rejoined = p.admit(claim(b, 3), small, 100_000, COOLDOWN).unwrap();
+        assert_eq!(rejoined.wg_key, PubKey([3; 32]));
+        assert_ne!(rejoined.mesh_ip, ma.mesh_ip);
+        assert_eq!(p.displaced_by(b), None);
     }
 
     #[test]
@@ -491,6 +579,48 @@ mod tests {
         assert!(stale.get("w-0").unwrap().removed);
         ab.merge(&a.to_vec());
         assert!(ab.get("w-0").unwrap().removed);
+    }
+
+    #[test]
+    fn endpoints_changed_behind_their_stamp_still_spread() {
+        let old: SocketAddr = "203.0.113.5:51820".parse().unwrap();
+        let new: SocketAddr = "203.0.113.6:51820".parse().unwrap();
+        // Admitted by a member whose clock runs 5 s ahead of the node's
+        let mut node = Roster::default();
+        node.admit(Claim { endpoints: vec![old], ..claim("w-0", 1) }, mesh(), 10_000, COOLDOWN).unwrap();
+        let mut peer = node.clone();
+
+        // Within those 5 s the node's address changes, and again in the same millisecond
+        assert!(node.set_endpoints("w-0", vec![new], 5_000));
+        peer.merge(&node.to_vec());
+        assert_eq!(peer.get("w-0").unwrap().endpoints, [new]);
+        assert!(node.set_endpoints("w-0", vec![old], 5_000));
+        peer.merge(&node.to_vec());
+        assert_eq!(peer, node);
+    }
+
+    #[test]
+    fn endpoints_stamped_alike_converge() {
+        let theirs: SocketAddr = "203.0.113.9:51820".parse().unwrap();
+        let own: SocketAddr = "203.0.113.5:51820".parse().unwrap();
+        // The admitter and the node itself stamp different endpoints at the same moment
+        let mut admitter = Roster::default();
+        admitter.admit(claim("w-0", 1), mesh(), 1_000, COOLDOWN).unwrap();
+        let mut node = admitter.clone();
+        admitter.set_endpoints("w-0", vec![theirs], 5_000);
+        node.set_endpoints("w-0", vec![own], 5_000);
+
+        let mut a = admitter.clone();
+        a.merge(&node.to_vec());
+        let mut n = node.clone();
+        n.merge(&admitter.to_vec());
+        assert_eq!(a, n);
+
+        // The node's own lost the tie: it stamps them again, and they spread
+        assert_eq!(n.get("w-0").unwrap().endpoints, [theirs]);
+        assert!(n.set_endpoints("w-0", vec![own], 5_000));
+        a.merge(&n.to_vec());
+        assert_eq!(a.get("w-0").unwrap().endpoints, [own]);
     }
 
     #[test]

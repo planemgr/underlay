@@ -6,7 +6,7 @@ DHT ([pkarr](https://github.com/pubky/pkarr)), so there is no DNS zone, coordina
 account to set up: a node needs the cluster's join token and nothing else. The kernel does the
 WireGuard; `underlay` only decides who peers with whom and at which address.
 
-Linux only (kernel WireGuard over netlink). Status: draft.
+Linux 5.0 or later only (kernel WireGuard over netlink). Status: draft.
 
 ## How it works
 
@@ -37,25 +37,35 @@ anyway; the design doesn't try to defend against token holders.
   then pulls the whole roster from it over the tunnel.
 - **Gossip.** Every interval each node exchanges rosters with one random peer over the mesh,
   which delivers whatever a push missed, and carries heartbeats and endpoint changes. The mesh
-  API is bound to the WireGuard interface, so the caller's mesh address is its identity.
+  API is bound to the WireGuard interface, so the caller's mesh address is its identity; calls
+  to it are bound there too, and never leave the host outside a tunnel.
 - **The roster** is a mergeable set: per name, the identity (key, address, removal) is
   last-writer-wins by the changing node's clock, heartbeats only grow, removals are tombstones.
   Nodes converge without a leader or consensus.
 - **Mesh addresses are hashes of node names**, so a name gets the same address after a reboot,
   under a new key, and even after every node lost its state. If two names hash to one address,
-  the one that joined first keeps it and the other moves itself to its next hash.
+  the one that joined first keeps it. The other can't announce a move over the mesh (its peers
+  only accept it at the address they know), so it asks to be admitted again, and the member
+  that answers moves it to its next hash and pushes that to everyone.
 - **No state outside the kernel.** The WireGuard interface outlives the daemon, so a restarted
   daemon adopts its key and gets the roster back from one of its peers; the tunnels don't
   notice. A reboot takes the interface with it: the node rejoins under the same name with a new
   key and gets the same address. A name can change keys at most once per cooldown (a minute), so
   two live nodes accidentally sharing a name trade it slowly and log it, instead of thrashing.
-- **The record** lists up to 6 entry points. Nodes with a public address add themselves while
-  there's room and refresh their entry; stale ones drop out. When no member answers a joining
-  node with a public address, it starts the cluster itself (seeds it). If two nodes seed at
-  once, each finds the other in the record, asks it for admission and the rosters merge. A node
-  with `UNDERLAY_PUBLISH=false` (a Kubernetes worker, say, so only control plane nodes are
-  listed) joins through the record but never lists itself or seeds: it waits for a node that
-  publishes, and takes its own entry out of the record unless it is the last fresh one.
+- **The record** lists up to 6 entry points, fewer when their names are long: it is one DHT
+  packet of at most 1000 bytes, and each entry point is listed with one public endpoint per
+  address family, its first. Joining nodes and readers (the Terraform provider) reach an entry
+  point only there, so a node with several public addresses of a family, some of them
+  firewalled, should name a reachable one in `UNDERLAY_ADVERTISE`: advertised addresses come
+  first. Members still dial each other at all of them. Nodes with a public address add
+  themselves while there's room and refresh their entry; stale ones drop out. Stale is by when
+  a node saw an entry refreshed, not by the entry's timestamp, so clocks that disagree don't
+  push live entry points out. When no member answers a joining node with a public address, it
+  starts the cluster itself (seeds it). If two nodes seed at once, each finds the other in the
+  record, asks it for admission and the rosters merge. A node with `UNDERLAY_PUBLISH=false` (a Kubernetes worker, say, so only
+  control plane nodes are listed) joins through the record but never lists itself or seeds: it
+  waits for a node that publishes, and takes its own entry out of the record unless it is the
+  last fresh one.
 - **Reading without joining.** A token holder that isn't a node (the Terraform provider) asks
   the record's entry points for their roster over the admission handshake, which authenticates
   both sides as for admission but registers nothing: readers don't show up in the roster or
@@ -83,7 +93,10 @@ Two nodes behind different NATs don't connect to each other yet (see below).
 Every release has static binaries and deb, rpm and apk packages (amd64, arm64), holding the
 daemon (`underlayd`) and the [command line](#command-line) (`underlay`). The packages install a
 systemd unit (an OpenRC service on Alpine) that reads its settings from
-`/etc/underlay/underlay.conf`. The service is not enabled on install; set the join token, then:
+`/etc/underlay/underlay.conf`. The daemon needs Linux 5.0 or later with WireGuard in the kernel
+(built in from 5.6, backported to some older ones such as Ubuntu 20.04's 5.4); on older kernels,
+such as RHEL 8's 4.18 and Debian 10's 4.19, it exits at startup. The service is not enabled on
+install; set the join token, then:
 
 ```sh
 systemctl enable --now underlay                          # Debian, Ubuntu, Fedora, RHEL, SUSE
@@ -104,16 +117,16 @@ The deb and apk packages aren't signed yet, so Alpine needs `apk add --allow-unt
 `underlayd` is a daemon without a command line. Everything comes from environment variables
 (cloud-init writes them to the systemd unit's `EnvironmentFile`); it needs `CAP_NET_ADMIN`.
 
-| Variable                                               | Default               |                                                                                |
-| ------------------------------------------------------ | --------------------- | ------------------------------------------------------------------------------ |
-| `UNDERLAY_JOIN_TOKEN`                                  | required              | `ul2:<32 random bytes, base64>:<mesh CIDR>`                                    |
-| `UNDERLAY_NAME`                                        | host name             | unique in the cluster, a DNS label                                             |
-| `UNDERLAY_ADVERTISE`                                   |                       | extra addresses peers can dial (a 1:1 NAT's public IP)                         |
-| `UNDERLAY_INTERFACE`                                   | `underlay0`           |                                                                                |
-| `UNDERLAY_LISTEN_PORT`, `_ADMISSION_PORT`, `_API_PORT` | 51820, 51821, 51822   | the same on every node                                                         |
-| `UNDERLAY_ADMISSION_PER_MINUTE`                        | 30                    | admission connections per source address (IPv6: per /64), in bursts of as many |
-| `UNDERLAY_DHT_BOOTSTRAP`                               | public Mainline nodes | `host:port,...`, for a private DHT                                             |
-| `UNDERLAY_PUBLISH`                                     | `true`                | `false`: join, but never list this node in the record or start a cluster      |
+| Variable                                               | Default               |                                                                                                             |
+| ------------------------------------------------------ | --------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `UNDERLAY_JOIN_TOKEN`                                  | required              | `ul2:<32 random bytes, base64>:<mesh CIDR>`                                                                 |
+| `UNDERLAY_NAME`                                        | host name             | unique in the cluster, a DNS label                                                                          |
+| `UNDERLAY_ADVERTISE`                                   |                       | extra addresses peers can dial (a 1:1 NAT's public IP)                                                      |
+| `UNDERLAY_INTERFACE`                                   | `underlay0`           |                                                                                                             |
+| `UNDERLAY_LISTEN_PORT`, `_ADMISSION_PORT`, `_API_PORT` | 51820, 51821, 51822   | the same on every node                                                                                      |
+| `UNDERLAY_ADMISSION_PER_MINUTE`                        | 30                    | admission connections per source address (IPv6: per /64, and 8 times as many per /48), in bursts of as many |
+| `UNDERLAY_DHT_BOOTSTRAP`                               | public Mainline nodes | `host:port,...`, for a private DHT                                                                          |
+| `UNDERLAY_PUBLISH`                                     | `true`                | `false`: join, but never list this node in the record or start a cluster                                    |
 
 The token is generated once per cluster, for example in Terraform or OpenTofu:
 

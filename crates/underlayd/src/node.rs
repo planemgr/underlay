@@ -3,9 +3,12 @@
 //! - **join**: get admitted by a node that already is a member, found in the roster we still
 //!   hold or in the cluster record. When nobody answers, a node with a public address starts
 //!   the cluster itself (seeds it), unless it doesn't publish.
-//! - **admit**: answer other nodes' admission requests and push the new member to everyone.
+//! - **admit**: answer other nodes' admission requests and push the new member to everyone. A
+//!   member asking again is moved if an older node holds its address.
 //! - **gossip**: exchange rosters with a random peer every interval, so whatever a push missed
-//!   still reaches everyone; heartbeats and endpoint changes travel this way too.
+//!   still reaches everyone; heartbeats and endpoint changes travel this way too. A member that
+//!   no peer answers, or that an older node holds the address of, asks to be admitted again:
+//!   its peers may only accept it at an address it doesn't know of yet.
 //! - **record**: keep the cluster record listing a few entry points, and ask entry points we
 //!   don't know to admit us, which merges partitions (two seeds, say). A node that doesn't
 //!   publish (Kubernetes workers, say) only reads the record, and takes itself out of it.
@@ -23,6 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use ipnet::IpNet;
 use rand::seq::SliceRandom;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::time::sleep;
@@ -31,7 +35,7 @@ use tracing::{debug, info, warn};
 use underlay::admission;
 use underlay::endpoints::{has_public, is_public};
 use underlay::proto::{AdmissionRequest, AdmissionResponse, ApiRequest, ApiResponse, Query, QueryResponse};
-use underlay::record::{Discovery, EntryPoint, MAX_ENTRY_POINTS};
+use underlay::record::{Discovery, EntryPoint, Sightings, fits};
 use underlay::roster::{Claim, Member, Roster};
 use underlay::token::JoinToken;
 use underlay::util::{PrivateKey, PubKey, now_millis, now_secs};
@@ -54,7 +58,8 @@ pub struct Settings {
     pub mtu: u32,
     pub token: JoinToken,
     pub admission_port: u16,
-    /// Admission connections each source address (IPv6: each /64) may open a minute
+    /// Admission connections each source address (IPv6: each /64, and each /48 eight times as
+    /// many) may open a minute
     pub admission_per_minute: u32,
     pub api_port: u16,
     pub dht_bootstrap: Vec<String>,
@@ -95,7 +100,7 @@ struct Node {
 struct Inner {
     roster: Roster,
     iface: wg::Interface,
-    /// The address the interface carries
+    /// The address last given to the interface; None until the first reconcile sets it up
     address: Option<IpNet>,
 }
 
@@ -127,13 +132,7 @@ pub async fn run(s: Settings) -> Result<()> {
         s,
     });
 
-    // Dual-stack where IPv6 is available, IPv4 only otherwise
-    let listener = match TcpListener::bind(SocketAddr::new(IpAddr::from([0u8; 16]), node.s.admission_port)).await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind(SocketAddr::new(IpAddr::from([0u8; 4]), node.s.admission_port))
-            .await
-            .context("binding the admission port")?,
-    };
+    let listener = bind_admission(node.s.admission_port)?;
     tokio::spawn(admission::serve(
         listener,
         node.private_key.0,
@@ -146,9 +145,10 @@ pub async fn run(s: Settings) -> Result<()> {
         IpNet::V4(_) => IpAddr::from([0u8; 4]),
         IpNet::V6(_) => IpAddr::from([0u8; 16]),
     };
-    let listener = api::bind(SocketAddr::new(any, node.s.api_port), node.s.interface.as_str())?;
     let handler = node.clone();
-    tokio::spawn(api::serve(listener, move |req, from| handler.handle_api(req, from)));
+    let mut api = api::Server::start(SocketAddr::new(any, node.s.api_port), node.s.interface, move |req, from| {
+        handler.handle_api(req, from)
+    })?;
 
     let n = node.clone();
     tokio::spawn(async move {
@@ -163,6 +163,10 @@ pub async fn run(s: Settings) -> Result<()> {
             if let Err(e) = n.reconcile() {
                 warn!("reconcile failed: {e:#}");
             }
+            // Reconcile creates a deleted interface again, under a new index
+            if let Err(e) = api.follow_interface() {
+                warn!("moving the mesh API to the new interface failed: {e:#}");
+            }
             tokio::select! {
                 _ = sleep(n.s.timings.tick) => {}
                 _ = n.wake.notified() => {}
@@ -173,6 +177,30 @@ pub async fn run(s: Settings) -> Result<()> {
     shutdown_signal().await;
     info!("stopping; the interface and its peers stay up");
     Ok(())
+}
+
+/// Listens on the admission port dual-stack where IPv6 is available, IPv4 only otherwise
+fn bind_admission(port: u16) -> Result<TcpListener> {
+    match listen(SocketAddr::new(IpAddr::from([0u8; 16]), port)) {
+        Ok(l) => Ok(l),
+        Err(e) => {
+            debug!("no dual-stack admission listener ({e:#}), listening on IPv4 only");
+            listen(SocketAddr::new(IpAddr::from([0u8; 4]), port)).context("binding the admission port")
+        }
+    }
+}
+
+fn listen(addr: SocketAddr) -> Result<TcpListener> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    // Explicitly: with net.ipv6.bindv6only=1 the default leaves IPv4 out
+    if addr.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into()).with_context(|| format!("binding {addr}"))?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(socket.into())?)
 }
 
 async fn shutdown_signal() {
@@ -199,20 +227,11 @@ impl Node {
 
     /// This node's addresses with its WireGuard port, advertised ones first
     fn local_endpoints(&self) -> Vec<SocketAddr> {
-        let mut ips = self.s.advertise.clone();
-        match crate::net::local_addrs(&self.s.interface) {
-            Ok(addrs) => ips.extend(addrs),
-            Err(e) => warn!("listing local addresses failed: {e}"),
-        }
-        let mut out: Vec<SocketAddr> = Vec::new();
-        for ip in ips {
-            let addr = SocketAddr::new(ip, self.s.listen_port);
-            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !out.contains(&addr) {
-                out.push(addr);
-            }
-        }
-        out.truncate(MAX_ENDPOINTS);
-        out
+        let discovered = crate::net::local_addrs(&self.s.interface).unwrap_or_else(|e| {
+            warn!("listing local addresses failed: {e}");
+            Vec::new()
+        });
+        endpoints(&self.s.advertise, discovered, self.s.listen_port)
     }
 
     /// An entry point for the record: a node's public endpoints only
@@ -224,6 +243,15 @@ impl Node {
             admission_port: self.s.admission_port,
             updated,
         }
+    }
+
+    /// Our own entry point, as we list it in the record: with the first public endpoint of each
+    /// address family. One is enough to be asked for admission, and more would take room in the
+    /// record that other entry points need.
+    fn own_entry_point(&self, endpoints: &[SocketAddr]) -> EntryPoint {
+        let mut entry = self.entry_point(&self.s.name, self.public_key, endpoints, now_secs());
+        entry.endpoints = one_per_family(&entry.endpoints);
+        entry
     }
 
     // Reconcile
@@ -241,13 +269,19 @@ impl Node {
         }
         let name = self.s.name.clone();
         inner.roster.set_endpoints(&name, local, now);
-        if let Some(ip) = inner.roster.resolve_conflict(&name, mesh, now) {
-            warn!("an older node holds our mesh address; moving to {ip}");
-        }
+        // Kept when an older node holds it: a move only reaches our peers through an admission
         let me = self.me(&inner).expect("checked above");
 
         let address = IpNet::new(me.mesh_ip, mesh.prefix_len())?;
-        if inner.address != Some(address) {
+        // Asked of the kernel every time: anything outside the daemon (`ip addr flush`, `ip link
+        // set down`, deleting the interface) can take the address or the link away, and the mesh
+        // is only routed to the interface while it is up with its address
+        let set_up_before = inner.address == Some(address);
+        let fault = if set_up_before { inner.iface.fault(address) } else { None };
+        if !set_up_before || fault.is_some() {
+            if let Some(fault) = fault {
+                warn!("interface {} {fault}; setting it up again", self.s.interface);
+            }
             inner.iface.configure(&self.private_key, self.s.listen_port)?;
             inner.iface.set_address(address, self.s.mtu)?;
             inner.address = Some(address);
@@ -262,12 +296,8 @@ impl Node {
             .cloned()
             .collect();
         let refs: Vec<&Member> = peers.iter().collect();
-        if let Err(e) = inner.iface.reconcile(&refs, self_public) {
-            // Set up again on the next tick, in case the interface was deleted
-            inner.address = None;
-            return Err(e);
-        }
-        Ok(())
+        // A deleted interface is set up again on the next tick, as it has no address
+        inner.iface.reconcile(&refs, self_public)
     }
 
     /// Tells every other member about `changed`, in the background
@@ -281,11 +311,11 @@ impl Node {
                 .map(|m| m.mesh_ip)
                 .collect()
         };
-        let port = self.s.api_port;
+        let (port, interface) = (self.s.api_port, self.s.interface);
         for ip in targets {
             let request = ApiRequest::Sync { members: changed.clone() };
             tokio::spawn(async move {
-                if let Err(e) = api::call(SocketAddr::new(ip, port), &request).await {
+                if let Err(e) = api::call(SocketAddr::new(ip, port), interface, &request).await {
                     debug!("pushing to {ip} failed: {e:#}");
                 }
             });
@@ -336,14 +366,27 @@ impl Node {
         }
     }
 
-    /// Joins when we aren't a member, gossips while we are
+    /// Joins when we aren't a member, gossips while we are, and asks to be admitted again when
+    /// gossip finds our peers may have dropped us
     async fn membership_loop(self: Arc<Self>) {
         loop {
             if !self.is_member() {
                 self.join().await;
             }
-            self.gossip().await;
+            if self.gossip().await {
+                self.readmit().await;
+            }
             sleep(self.s.timings.gossip).await;
+        }
+    }
+
+    /// Asks to be admitted again while we are a member. The member that admits us moves us if
+    /// an older node holds our address, and pushes the move to everyone. We can't announce a
+    /// move ourselves: our peers only accept our packets from the address they know us by.
+    async fn readmit(&self) {
+        let (request, targets, _) = self.admission().await;
+        if !self.ask(&targets, &request).await {
+            debug!("no member admitted us again; asking again next round");
         }
     }
 
@@ -352,7 +395,8 @@ impl Node {
     async fn join(&self) {
         let mut backoff = Duration::from_secs(2);
         let mut round = 1;
-        loop {
+        // Done once we are a member, whatever the last round returned (a roster exchange can bring us in too)
+        while !self.is_member() {
             match self.try_join(round).await {
                 Ok(true) => return,
                 Ok(false) => debug!("join round {round} failed, retrying in {backoff:?}"),
@@ -366,6 +410,28 @@ impl Node {
 
     /// One join round. Returns whether we are a member now.
     async fn try_join(&self, round: u32) -> Result<bool> {
+        let (request, targets, record_empty) = self.admission().await;
+        if self.ask(&targets, &request).await {
+            return Ok(true);
+        }
+
+        // Seeding lists us as the only entry point: a node that doesn't publish waits for one that does
+        let can_seed = self.s.publish && has_public(&request.endpoints);
+        if can_seed && (record_empty || round > SEED_AFTER_ROUNDS) {
+            self.seed(request).await?;
+            return Ok(true);
+        }
+        if targets.is_empty() && !can_seed {
+            let why = if self.s.publish { "without a public address" } else { "not publishing" };
+            debug!("no member to join yet, and {why} this node can't start the cluster");
+        }
+        Ok(false)
+    }
+
+    /// What to ask for admission, and whom: members we know of (from before a daemon restart, an
+    /// eviction) and the record's entry points, in random order. Also whether the record is
+    /// known to be empty.
+    async fn admission(&self) -> (AdmissionRequest, Vec<EntryPoint>, bool) {
         let endpoints = self.local_endpoints();
         let (mut targets, hint) = {
             let inner = self.lock();
@@ -391,25 +457,19 @@ impl Node {
         targets.shuffle(&mut rand::rng());
 
         let request = AdmissionRequest { name: self.s.name.clone(), wg_key: self.public_key, endpoints, hint };
-        for target in &targets {
-            match self.request_admission(target, &request).await {
-                Ok(true) => return Ok(true),
+        (request, targets, record_empty)
+    }
+
+    /// Asks `targets` in turn until one admits us. Returns whether one did.
+    async fn ask(&self, targets: &[EntryPoint], request: &AdmissionRequest) -> bool {
+        for target in targets {
+            match self.request_admission(target, request).await {
+                Ok(true) => return true,
                 Ok(false) => {}
                 Err(e) => debug!("admission at {} failed: {e:#}", target.name),
             }
         }
-
-        // Seeding lists us as the only entry point: a node that doesn't publish waits for one that does
-        let can_seed = self.s.publish && has_public(&request.endpoints);
-        if can_seed && (record_empty || round > SEED_AFTER_ROUNDS) {
-            self.seed(request).await?;
-            return Ok(true);
-        }
-        if targets.is_empty() && !can_seed {
-            let why = if self.s.publish { "without a public address" } else { "not publishing" };
-            debug!("no member to join yet, and {why} this node can't start the cluster");
-        }
-        Ok(false)
+        false
     }
 
     /// Asks `target` to admit us. Returns whether it did; refusals are logged.
@@ -418,13 +478,22 @@ impl Node {
         for addr in target.admission_addrs() {
             match admission::request(addr, target.wg_key, &self.private_key.0, &self.s.token, request).await {
                 Ok(AdmissionResponse::Accepted { member, admitter }) => {
-                    info!("admitted by {} as {}", admitter.name, member.mesh_ip);
-                    {
+                    let before = {
                         let mut inner = self.lock();
-                        let from = addr.ip();
-                        self.merge_received(&mut inner.roster, &[member, admitter.clone()], from);
+                        let before = self.me(&inner).map(|m| m.mesh_ip);
+                        self.merge_received(&mut inner.roster, &[member.clone(), admitter.clone()], addr.ip());
+                        before
+                    };
+                    let (name, ip) = (&admitter.name, member.mesh_ip);
+                    match before {
+                        None => info!("admitted by {name} as {ip}"),
+                        Some(old) if old != ip => warn!("{name} moved us from {old} to {ip}: another node holds {old}"),
+                        Some(_) => debug!("{name} admitted us again as {ip}"),
                     }
-                    self.wake.notify_one();
+                    // Onto the address the admitter knows us by, which the sync has to come from
+                    if let Err(e) = self.reconcile() {
+                        warn!("reconcile failed: {e:#}");
+                    }
                     // The rest of the roster, right away
                     if let Err(e) = self.sync_with(admitter.mesh_ip).await {
                         debug!("first sync with {} failed: {e:#}", admitter.name);
@@ -443,9 +512,10 @@ impl Node {
 
     /// Starts the cluster: admits ourselves and lists ourselves as the only entry point (any
     /// listed ones didn't answer). If another node seeded at the same time, the record loop
-    /// merges the two.
+    /// merges the two. Fails only when we can't admit ourselves: once we are a member, the
+    /// record loop publishes again if this publish fails.
     async fn seed(&self, request: AdmissionRequest) -> Result<()> {
-        let entry_point = self.entry_point(&self.s.name, self.public_key, &request.endpoints, now_secs());
+        let entry_point = self.own_entry_point(&request.endpoints);
         {
             let mut inner = self.lock();
             let claim =
@@ -457,12 +527,17 @@ impl Node {
             warn!("no member answered; starting the cluster as {}", me.mesh_ip);
         }
         self.wake.notify_one();
-        self.discovery.publish(&[entry_point]).await
+        if let Err(e) = self.discovery.publish(&[entry_point]).await {
+            warn!("publishing the cluster record failed, retrying later: {e:#}");
+        }
+        Ok(())
     }
 
     /// Exchanges rosters with a random peer (ones with a live session first), heartbeat
-    /// included, and expires silent nodes
-    async fn gossip(&self) {
+    /// included, and expires silent nodes. Returns whether to ask to be admitted again: when an
+    /// older node holds our address, or no peer answered (they may have dropped us for that
+    /// reason before we heard of it, or expired us).
+    async fn gossip(&self) -> bool {
         let now = now_millis();
         let peers: Vec<(String, IpAddr)> = {
             let mut inner = self.lock();
@@ -488,9 +563,13 @@ impl Node {
             peers.into_iter().map(|(_, name, ip)| (name, ip)).collect()
         };
 
+        let mut answered = peers.is_empty();
         for (name, ip) in peers.into_iter().take(GOSSIP_TRIES) {
             match self.sync_with(ip).await {
-                Ok(()) => break,
+                Ok(()) => {
+                    answered = true;
+                    break;
+                }
                 Err(e) => debug!("gossip with {name} failed: {e:#}"),
             }
         }
@@ -502,13 +581,23 @@ impl Node {
                 Some(_) => warn!("we were removed from the cluster; rejoining"),
                 None => {}
             }
+            return false;
         }
+        if let Some(older) = inner.roster.displaced_by(&self.s.name) {
+            warn!("{} joined before us and holds our mesh address {}; asking to be moved", older.name, older.mesh_ip);
+            return true;
+        }
+        if !answered {
+            debug!("no peer answered; asking to be admitted again in case they dropped us");
+        }
+        !answered
     }
 
     /// One roster exchange with the node at `ip`
     async fn sync_with(&self, ip: IpAddr) -> Result<()> {
         let members = self.lock().roster.to_vec();
-        match api::call(SocketAddr::new(ip, self.s.api_port), &ApiRequest::Sync { members }).await? {
+        let addr = SocketAddr::new(ip, self.s.api_port);
+        match api::call(addr, self.s.interface, &ApiRequest::Sync { members }).await? {
             ApiResponse::Sync { members } => {
                 let changed = self.merge_received(&mut self.lock().roster, &members, ip);
                 if changed {
@@ -525,6 +614,7 @@ impl Node {
     /// Reads the record every interval: asks entry points we don't know to admit us (merging
     /// partitions) and lists ourselves while there is room, or refreshes our entry
     async fn record_loop(self: Arc<Self>) {
+        let mut sightings = Sightings::default();
         loop {
             sleep(self.s.timings.record).await;
             if !self.is_member() {
@@ -532,8 +622,9 @@ impl Node {
             }
             match self.discovery.resolve().await {
                 Ok(entries) => {
+                    sightings.note(&entries, now_secs(), self.s.timings.entry_ttl);
                     self.merge_partitions(&entries).await;
-                    if let Err(e) = self.maybe_publish(&entries).await {
+                    if let Err(e) = self.maybe_publish(&entries, &sightings).await {
                         warn!("publishing the cluster record failed: {e:#}");
                     }
                 }
@@ -570,13 +661,12 @@ impl Node {
         }
     }
 
-    /// Lists us in the record while it has room, and refreshes our entry before it goes stale.
-    /// Entry points that went stale or rejoined under a new key are dropped on the way. A node
-    /// that doesn't publish takes itself out instead.
-    async fn maybe_publish(&self, entries: &[EntryPoint]) -> Result<()> {
+    /// Lists us in the record while it has room, and refreshes our entry before it goes stale
+    /// (see [`with_us`]). A node that doesn't publish takes itself out instead.
+    async fn maybe_publish(&self, entries: &[EntryPoint], sightings: &Sightings) -> Result<()> {
+        let (now, ttl) = (now_secs(), self.s.timings.entry_ttl);
         if !self.s.publish {
-            let ttl = self.s.timings.entry_ttl;
-            if let Some(rest) = without_us(entries, &self.s.name, self.public_key, now_secs(), ttl) {
+            if let Some(rest) = without_us(entries, &self.s.name, self.public_key, sightings, now, ttl) {
                 self.discovery.publish(&rest).await?;
                 info!("took this node out of the cluster record ({} entry points left)", rest.len());
             }
@@ -586,35 +676,16 @@ impl Node {
             let inner = self.lock();
             let Some(me) = self.me(&inner) else { return Ok(()) };
             let live: Vec<(String, PubKey)> = inner.roster.live().map(|m| (m.name.clone(), m.wg_key)).collect();
-            (self.entry_point(&me.name, me.wg_key, &me.endpoints, now_secs()), live)
+            (self.own_entry_point(&me.endpoints), live)
         };
         if own.endpoints.is_empty() {
             return Ok(());
         }
-
-        let now = now_secs();
-        let ttl = self.s.timings.entry_ttl;
-        let mut others: Vec<EntryPoint> = entries
-            .iter()
-            .filter(|e| e.wg_key != own.wg_key && e.name != own.name && e.is_fresh(now, ttl))
-            .filter(|e| !live.iter().any(|(name, key)| *name == e.name && key.0 != e.wg_key))
-            .cloned()
-            .collect();
-        let listed = entries.iter().find(|e| e.wg_key == own.wg_key && e.endpoints == own.endpoints);
-        let due = match listed {
-            Some(e) => now.saturating_sub(e.updated) >= ttl.as_secs() / 3 || others.len() + 1 != entries.len(),
-            None => others.len() < MAX_ENTRY_POINTS,
-        };
-        if !due {
+        let Some(record) = with_us(entries, own, &live, sightings, now, ttl) else {
             return Ok(());
-        }
-        // Prefer entry points we know to be members
-        others.sort_by_key(|e| !live.iter().any(|(_, key)| key.0 == e.wg_key));
-        others.truncate(MAX_ENTRY_POINTS - 1);
-        others.push(own);
-        others.sort_by(|a, b| a.name.cmp(&b.name));
-        self.discovery.publish(&others).await?;
-        debug!("published the cluster record ({} entry points)", others.len());
+        };
+        self.discovery.publish(&record).await?;
+        debug!("published the cluster record ({} entry points)", record.len());
         Ok(())
     }
 }
@@ -635,16 +706,27 @@ impl admission::Handler for Node {
             drop(inner);
             return refuse("this node isn't a member yet".into());
         };
-        let previous = inner.roster.get(&req.name).filter(|m| !m.removed).map(|m| m.wg_key);
+        let previous = inner.roster.get(&req.name).filter(|m| !m.removed).cloned();
         let endpoints = req.endpoints.into_iter().take(MAX_ENDPOINTS).collect();
         let claim = Claim { name: &req.name, wg_key: req.wg_key, endpoints, hint: req.hint };
         match inner.roster.admit(claim, self.s.token.mesh_cidr, now, self.s.timings.cooldown) {
             Ok(member) => {
                 drop(inner);
-                match previous {
-                    Some(key) if key == member.wg_key => debug!("{} is already a member", member.name),
-                    Some(_) => info!("{} rejoined with a new key at {} (from {from})", member.name, member.mesh_ip),
-                    None => info!("admitted {} as {} (from {from})", member.name, member.mesh_ip),
+                let (name, ip) = (&member.name, member.mesh_ip);
+                match &previous {
+                    Some(p) if *p == member => {
+                        // Nothing to tell anyone; it may have asked because its peers don't answer
+                        debug!("{name} is already a member");
+                        return AdmissionResponse::Accepted { member, admitter };
+                    }
+                    Some(p) if p.wg_key != member.wg_key => {
+                        info!("{name} rejoined with a new key at {ip} (from {from})")
+                    }
+                    Some(p) => {
+                        let old = p.mesh_ip;
+                        info!("moved {name} from {old} to {ip}: an older node holds {old} (from {from})")
+                    }
+                    None => info!("admitted {name} as {ip} (from {from})"),
                 }
                 self.wake.notify_one();
                 self.push(vec![member.clone()]);
@@ -671,15 +753,99 @@ impl admission::Handler for Node {
     }
 }
 
+/// The record with our entry `own` in it, for a node that publishes: `None` when it lists us as
+/// we are and our entry is fresh enough, or when it has no room for us. Room is what one record
+/// [`fits`]: long names leave room for fewer. Entry points that went stale (as we saw them, see
+/// [`Sightings`]) or rejoined under a new key (`live` are the members we know of) are dropped on
+/// the way. Once listed we keep our place: if our entry grows, entry points we don't know to be
+/// members make room first.
+fn with_us(
+    entries: &[EntryPoint],
+    own: EntryPoint,
+    live: &[(String, PubKey)],
+    sightings: &Sightings,
+    now: u64,
+    ttl: Duration,
+) -> Option<Vec<EntryPoint>> {
+    let mut others: Vec<EntryPoint> = entries
+        .iter()
+        .filter(|e| e.wg_key != own.wg_key && e.name != own.name && sightings.is_fresh(e, now, ttl))
+        .filter(|e| !live.iter().any(|(name, key)| *name == e.name && key.0 != e.wg_key))
+        .cloned()
+        .collect();
+    let due = match entries.iter().find(|e| e.wg_key == own.wg_key) {
+        Some(e) => {
+            *e != EntryPoint { updated: e.updated, ..own.clone() }
+                || now.saturating_sub(e.updated) >= ttl.as_secs() / 3
+                // Stamped ahead of our clock, which went back: it would go unrefreshed until our
+                // clock caught up, and other nodes would take it as stale meanwhile
+                || e.updated > now
+                || others.len() + 1 != entries.len()
+        }
+        None => fits(&[others.as_slice(), std::slice::from_ref(&own)].concat()),
+    };
+    if !due {
+        return None;
+    }
+    // Prefer entry points we know to be members
+    others.sort_by_key(|e| !live.iter().any(|(_, key)| key.0 == e.wg_key));
+    let mut record = vec![own];
+    for e in others {
+        record.push(e);
+        if !fits(&record) {
+            record.pop();
+        }
+    }
+    record.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(record)
+}
+
+/// The advertised addresses, then the discovered ones with public ones first, each once on
+/// `port`, at most `MAX_ENDPOINTS`. The kernel lists every IPv4 address before any IPv6 one, so
+/// without the sort a host with many private IPv4 addresses (bridges, CNI) would cut its only
+/// public IPv6 one, and count as behind NAT.
+fn endpoints(advertise: &[IpAddr], mut discovered: Vec<IpAddr>, port: u16) -> Vec<SocketAddr> {
+    // Stable, so each kind keeps the kernel's order
+    discovered.sort_by_key(|ip| !is_public(*ip));
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for ip in advertise.iter().copied().chain(discovered) {
+        let addr = SocketAddr::new(ip, port);
+        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out.truncate(MAX_ENDPOINTS);
+    out
+}
+
+/// The first of `endpoints` of each address family
+fn one_per_family(endpoints: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for e in endpoints {
+        if !out.iter().any(|o| o.is_ipv4() == e.is_ipv4()) {
+            out.push(*e);
+        }
+    }
+    out
+}
+
 /// The record without our entry, for a node that doesn't publish: `None` when we aren't listed,
 /// or when no fresh entry point would be left. Then our entry stays until it goes stale, since a
 /// record of none would make the next node with a public address start another cluster.
-fn without_us(entries: &[EntryPoint], name: &str, key: PubKey, now: u64, ttl: Duration) -> Option<Vec<EntryPoint>> {
+fn without_us(
+    entries: &[EntryPoint],
+    name: &str,
+    key: PubKey,
+    sightings: &Sightings,
+    now: u64,
+    ttl: Duration,
+) -> Option<Vec<EntryPoint>> {
     let ours = |e: &EntryPoint| e.wg_key == key.0 || e.name == name;
     if !entries.iter().any(ours) {
         return None;
     }
-    let rest: Vec<EntryPoint> = entries.iter().filter(|e| !ours(e) && e.is_fresh(now, ttl)).cloned().collect();
+    let rest: Vec<EntryPoint> =
+        entries.iter().filter(|e| !ours(e) && sightings.is_fresh(e, now, ttl)).cloned().collect();
     (!rest.is_empty()).then_some(rest)
 }
 
@@ -689,6 +855,12 @@ mod tests {
 
     const TTL: Duration = Duration::from_secs(3600);
     const NOW: u64 = 10_000;
+    const DAY: u64 = 24 * 60 * 60;
+
+    /// Nothing noted: entry points are judged as in the first record a node reads
+    fn unseen() -> Sightings {
+        Sightings::default()
+    }
 
     fn entry(name: &str, key: u8, updated: u64) -> EntryPoint {
         EntryPoint {
@@ -700,10 +872,159 @@ mod tests {
         }
     }
 
+    fn dual_stack(name: &str, key: u8) -> EntryPoint {
+        let endpoints = vec!["203.0.113.1:51820".parse().unwrap(), "[2001:db8::1]:51820".parse().unwrap()];
+        EntryPoint { endpoints, ..entry(name, key, NOW) }
+    }
+
+    /// A GKE-style node name, 44 characters
+    fn gke(i: u8) -> String {
+        format!("gke-prod-cluster-default-pool-1a2b3c4d-x7k{i}")
+    }
+
+    #[test]
+    fn a_publishing_node_lists_itself_while_there_is_room() {
+        let entries: Vec<_> = (0..5).map(|i| dual_stack(&format!("cp-{i}"), i)).collect();
+        let record = with_us(&entries, dual_stack("cp-5", 5), &[], &unseen(), NOW, TTL).unwrap();
+        assert_eq!(record.len(), 6);
+        // Full
+        assert_eq!(with_us(&record, dual_stack("cp-6", 6), &[], &unseen(), NOW, TTL), None);
+    }
+
+    #[test]
+    fn long_names_fill_the_record_sooner() {
+        // Five dual-stack nodes with GKE-style names leave no room for a sixth
+        let entries: Vec<_> = (0..5).map(|i| dual_stack(&gke(i), i)).collect();
+        assert_eq!(with_us(&entries, dual_stack(&gke(5), 5), &[], &unseen(), NOW, TTL), None);
+        // Until one goes stale
+        let mut entries = entries;
+        entries[0].updated = NOW - TTL.as_secs();
+        let record = with_us(&entries, dual_stack(&gke(5), 5), &[], &unseen(), NOW, TTL).unwrap();
+        assert_eq!(record.iter().map(|e| e.wg_key[0]).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_listed_node_keeps_its_place_when_its_entry_grows() {
+        // As long as names get
+        let name = |i: u8| format!("node-{i}-{}", "x".repeat(56));
+        // Listed with an IPv4 endpoint only, and room for no more
+        let mut entries: Vec<_> = (1..5).map(|i| dual_stack(&name(i), i)).collect();
+        entries.insert(0, entry(&name(0), 0, NOW));
+        let grown = dual_stack(&name(0), 0);
+        assert!(fits(&entries) && !fits(&[&entries[1..], std::slice::from_ref(&grown)].concat()));
+
+        // node-4 is the one we don't know to be a member
+        let live: Vec<_> = (0..4).map(|i| (name(i), PubKey([i; 32]))).collect();
+        let record = with_us(&entries, grown.clone(), &live, &unseen(), NOW, TTL).unwrap();
+        assert_eq!(record, [grown, entries[1].clone(), entries[2].clone(), entries[3].clone()]);
+        // It waits for room instead of pushing another out in turn
+        assert_eq!(with_us(&record, dual_stack(&name(4), 4), &live, &unseen(), NOW, TTL), None);
+    }
+
+    #[test]
+    fn a_listed_node_refreshes_its_entry_when_due_or_changed() {
+        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW)];
+        assert_eq!(with_us(&entries, entry("cp-1", 2, NOW + 1), &[], &unseen(), NOW + 1, TTL), None);
+        // A third of the way to stale
+        let later = NOW + TTL.as_secs() / 3;
+        assert!(with_us(&entries, entry("cp-1", 2, later), &[], &unseen(), later, TTL).is_some());
+        // Restarted with another admission port
+        let moved = EntryPoint { admission_port: 51822, ..entry("cp-1", 2, NOW + 1) };
+        assert_eq!(
+            with_us(&entries, moved.clone(), &[], &unseen(), NOW + 1, TTL).unwrap(),
+            [entry("cp-0", 1, NOW), moved]
+        );
+    }
+
+    #[test]
+    fn our_entry_stamped_ahead_of_our_clock_is_rewritten() {
+        // From before our clock went back: by it, the entry wouldn't be due for a while yet
+        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW + 60)];
+        let record = with_us(&entries, entry("cp-1", 2, NOW), &[], &unseen(), NOW, TTL).unwrap();
+        assert_eq!(record, [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW)]);
+    }
+
+    #[test]
+    fn a_node_running_behind_keeps_the_others() {
+        // Ten minutes behind, every other entry point is stamped ahead of our clock
+        let now = NOW - 600;
+        let entries: Vec<_> = (0..5).map(|i| entry(&format!("cp-{i}"), i, NOW)).collect();
+        let mut seen = Sightings::default();
+        seen.note(&entries, now, TTL);
+        let record = with_us(&entries, entry("b", 9, now), &[], &seen, now, TTL).unwrap();
+        assert_eq!(record.len(), 6);
+        assert!(entries.iter().all(|e| record.contains(e)));
+        // Not publishing, it takes itself out and leaves them
+        let listed = [&entries[..], &[entry("worker-0", 9, now)][..]].concat();
+        seen.note(&listed, now, TTL);
+        assert_eq!(without_us(&listed, "worker-0", PubKey([9; 32]), &seen, now, TTL).unwrap(), entries);
+    }
+
+    #[test]
+    fn a_node_running_ahead_stays_listed() {
+        // cp-1's clock runs ten minutes ahead of ours; it refreshes its entry every third of TTL
+        let mut seen = Sightings::default();
+        for round in 0..6 {
+            let now = NOW + round * TTL.as_secs() / 3;
+            let entries = [entry("cp-0", 1, now), entry("cp-1", 2, now + 600)];
+            seen.note(&entries, now, TTL);
+            assert_eq!(with_us(&entries, entry("cp-0", 1, now), &[], &seen, now, TTL), None, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_node_running_far_ahead_drops_the_others_once() {
+        // Two hours ahead, cp-0's entry looks long stale the first time we see it
+        let ahead = 2 * TTL.as_secs();
+        let mut seen = Sightings::default();
+        let entries = [entry("cp-0", 1, NOW), entry("cp-1", 2, NOW + ahead)];
+        seen.note(&entries, NOW + ahead, TTL);
+        let record = with_us(&entries, entry("cp-1", 2, NOW + ahead), &[], &seen, NOW + ahead, TTL).unwrap();
+        assert_eq!(record, [entry("cp-1", 2, NOW + ahead)]);
+        // cp-0 adds itself back, and from then on stays while it refreshes
+        for round in 1..6 {
+            let t = round * TTL.as_secs() / 3;
+            let entries = [entry("cp-0", 1, NOW + t), entry("cp-1", 2, NOW + ahead + t)];
+            seen.note(&entries, NOW + ahead + t, TTL);
+            let own = entry("cp-1", 2, NOW + ahead + t);
+            assert_eq!(with_us(&entries, own, &[], &seen, NOW + ahead + t, TTL), None, "round {round}");
+        }
+    }
+
+    #[test]
+    fn an_entry_stamped_far_ahead_goes_stale_unrefreshed() {
+        // cp-0's clock ran a day ahead, and cp-0 is gone: by its stamp, it would stay until then
+        let gone = entry("cp-0", 1, NOW + DAY);
+        let mut seen = Sightings::default();
+        let entries = [gone.clone(), entry("cp-1", 2, NOW)];
+        seen.note(&entries, NOW, TTL);
+        assert_eq!(with_us(&entries, entry("cp-1", 2, NOW), &[], &seen, NOW, TTL), None);
+        let later = NOW + TTL.as_secs();
+        let entries = [gone.clone(), entry("cp-1", 2, later - 1)];
+        seen.note(&entries, later, TTL);
+        let record = with_us(&entries, entry("cp-1", 2, later), &[], &seen, later, TTL).unwrap();
+        assert_eq!(record, [entry("cp-1", 2, later)]);
+        // Nor does it count as the last fresh entry point
+        let entries = [gone, entry("worker-0", 2, later - 1)];
+        seen.note(&entries, later, TTL);
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), &seen, later, TTL), None);
+    }
+
+    #[test]
+    fn an_entry_point_lists_one_endpoint_per_family() {
+        let endpoints: Vec<SocketAddr> =
+            ["203.0.113.1:51820", "[2001:db8::1]:51820", "203.0.113.2:51820", "[2001:db8::2]:51820"]
+                .iter()
+                .map(|a| a.parse().unwrap())
+                .collect();
+        assert_eq!(one_per_family(&endpoints), endpoints[..2]);
+        assert_eq!(one_per_family(&endpoints[2..3]), endpoints[2..3]);
+    }
+
     #[test]
     fn a_node_that_doesnt_publish_takes_itself_out() {
         let entries = [entry("cp-0", 1, NOW), entry("worker-0", 2, NOW), entry("cp-1", 3, NOW)];
-        let rest = without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap();
+        let rest = without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL).unwrap();
         assert_eq!(rest, [entry("cp-0", 1, NOW), entry("cp-1", 3, NOW)]);
     }
 
@@ -711,27 +1032,69 @@ mod tests {
     fn an_entry_under_our_name_or_key_is_ours() {
         // Listed before a reboot gave us a new key
         let entries = [entry("cp-0", 1, NOW), entry("worker-0", 9, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-0", 1, NOW)]);
+        assert_eq!(
+            without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL).unwrap(),
+            [entry("cp-0", 1, NOW)]
+        );
         // Listed under another name, with our key
         let entries = [entry("cp-0", 1, NOW), entry("old-name", 2, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-0", 1, NOW)]);
+        assert_eq!(
+            without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL).unwrap(),
+            [entry("cp-0", 1, NOW)]
+        );
+    }
+
+    #[test]
+    fn many_private_addresses_dont_crowd_out_a_public_one() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Dump order: every IPv4 address before any IPv6 one
+        let mut discovered: Vec<IpAddr> = (1..=9).map(|i| ip(&format!("10.0.{i}.1"))).collect();
+        discovered.extend([ip("fd00::1"), ip("2001:4860::1")]);
+        let out = endpoints(&[], discovered.clone(), 51820);
+        assert_eq!(out.len(), MAX_ENDPOINTS);
+        assert_eq!(out[0], "[2001:4860::1]:51820".parse().unwrap());
+        assert!(has_public(&out));
+        // The private ones keep their order
+        assert_eq!(out[1], "10.0.1.1:51820".parse().unwrap());
+
+        // Advertised addresses stay first, even private ones
+        let out = endpoints(&[ip("172.16.0.5"), ip("10.0.1.1")], discovered, 51820);
+        assert_eq!(out[0], "172.16.0.5:51820".parse().unwrap());
+        assert_eq!(out[1], "10.0.1.1:51820".parse().unwrap());
+        assert_eq!(out[2], "[2001:4860::1]:51820".parse().unwrap());
+        assert_eq!(out.iter().filter(|a| **a == out[1]).count(), 1);
     }
 
     #[test]
     fn nothing_to_do_when_not_listed() {
         let entries = [entry("cp-0", 1, NOW), entry("cp-1", 3, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
-        assert_eq!(without_us(&[], "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL), None);
+        assert_eq!(without_us(&[], "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL), None);
     }
 
     #[test]
     fn the_last_fresh_entry_point_stays() {
         let entries = [entry("worker-0", 2, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL), None);
         // Stale ones don't count, and don't stay
         let entries = [entry("cp-0", 1, NOW - TTL.as_secs()), entry("worker-0", 2, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL), None);
+        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL), None);
         let entries = [entry("cp-0", 1, NOW - TTL.as_secs()), entry("worker-0", 2, NOW), entry("cp-1", 3, NOW)];
-        assert_eq!(without_us(&entries, "worker-0", PubKey([2; 32]), NOW, TTL).unwrap(), [entry("cp-1", 3, NOW)]);
+        assert_eq!(
+            without_us(&entries, "worker-0", PubKey([2; 32]), &unseen(), NOW, TTL).unwrap(),
+            [entry("cp-1", 3, NOW)]
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_port_takes_ipv4_whatever_bindv6only_says() {
+        let listener = bind_admission(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        if addr.is_ipv6() {
+            assert!(!socket2::SockRef::from(&listener).only_v6().unwrap());
+        }
+        let connect = tokio::net::TcpStream::connect(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), addr.port()));
+        let (accepted, _) = tokio::join!(listener.accept(), connect);
+        accepted.unwrap();
     }
 }
