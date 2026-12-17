@@ -112,6 +112,13 @@ zypper addrepo https://planemgr.github.io/underlay/rpm/underlay.repo
 
 The deb and apk packages aren't signed yet, so Alpine needs `apk add --allow-untrusted`.
 
+### Upgrading from 0.1
+
+Nodes of either version admit each other and exchange rosters, so a cluster can be upgraded one node at a time. Upgrading a package restarts the daemon, which adopts its WireGuard interface as after any restart, so the tunnels stay up.
+
+- The daemon is now `underlayd`, and `underlay` is the [command line](#command-line). The packages' service runs the new name, but a unit or script of your own that runs `underlay` from the tarball must run `underlayd` instead.
+- The command line and the [Terraform provider](#terraform-provider) read the roster from the record's entry points, and only entry points running 0.2.0 or later answer: upgrade at least one node that publishes before using them.
+
 ## Running
 
 `underlayd` is a daemon without a command line. Everything comes from environment variables
@@ -152,8 +159,7 @@ whose own network uses that range needs another one.
 
 `underlay` reads a cluster from the shell without joining it, the way the
 [Terraform provider](#terraform-provider) does: it needs the join token, but not WireGuard, root
-or a running daemon, so it works from a laptop as well as from a node. It builds for Linux, macOS
-and Windows.
+or a running daemon, so it works from a laptop as well as from a node. Every release has it for Linux, macOS and Windows (the `underlay-cli-*` archives); on Linux it is also in the daemon's tarball and packages.
 
 ```sh
 export UNDERLAY_JOIN_TOKEN=ul2:...      # or --join-token-file PATH (- for stdin); never an argument
@@ -221,7 +227,7 @@ Terraform's local mirror, and `terraform init` finds it there:
 
 ```sh
 dir=~/.terraform.d/plugins/registry.terraform.io/planemgr/underlay   # OpenTofu: registry.opentofu.org
-mkdir -p "$dir" && cp terraform-provider-underlay_0.1.0_linux_amd64.zip "$dir/"
+mkdir -p "$dir" && cp terraform-provider-underlay_0.2.0_linux_amd64.zip "$dir/"
 ```
 
 ## Development

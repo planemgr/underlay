@@ -13,7 +13,7 @@ The provider finds the cluster's entry points in its record on the DHT and asks 
 roster over the admission handshake, which answers holders of the join token only. Nothing is
 written: no member is added, and the cluster record is left as it is. Rosters from every entry
 point that answers within a second of the first are merged, so one node with a stale view doesn't
-decide the answer.
+decide the answer. Only entry points running underlay 0.2.0 or later answer: older nodes drop the request, so at least one listed node must run 0.2.0 or later.
 
 Being ephemeral, the roster is read again on every plan and apply and is never stored in state
 or plan files. It needs Terraform 1.10 or OpenTofu 1.11.
