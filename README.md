@@ -135,11 +135,14 @@ Nodes of either version admit each other and exchange rosters, so a cluster can 
 | `UNDERLAY_DHT_BOOTSTRAP`                               | public Mainline nodes | `host:port,...`, for a private DHT                                                                          |
 | `UNDERLAY_PUBLISH`                                     | `true`                | `false`: join, but never list this node in the record or start a cluster                                    |
 
-The token is generated once per cluster, for example in Terraform or OpenTofu:
+Generate the token once per cluster, for example in Terraform or OpenTofu next to the nodes, and give it to every node. There's nothing to register or bootstrap: the first node with a public address that finds no cluster record starts the cluster. The [command line](#command-line) and
+the [Terraform provider](#terraform-provider) use the same token to read the cluster without
+joining it.
 
 ```hcl
 resource "random_bytes" "underlay" { length = 32 }
 locals { underlay_token = "ul2:${random_bytes.underlay.base64}:100.64.0.0/10" }
+# each node's /etc/underlay/underlay.conf: UNDERLAY_JOIN_TOKEN=${local.underlay_token}
 ```
 
 To see what a node is doing, look at the kernel (`wg show underlay0`, `ip addr show underlay0`)
